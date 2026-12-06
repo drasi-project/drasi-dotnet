@@ -1,0 +1,208 @@
+// Copyright 2026 The Drasi Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+using System.Runtime.Serialization;
+using System.Text.Json.Nodes;
+using Drasi;
+using Microsoft.Azure.WebJobs.Host.Executors;
+using Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.Triggers;
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace Drasi.Azure.LogicApps.Tests;
+
+public sealed class DurableCheckpointTests
+{
+    [Fact]
+    public async Task TransientExecutorFailureRetriesAndAdvancesCheckpointOnlyOnSuccess()
+    {
+        await using var scope = new TempTestScope();
+        var connOpts = scope.CreateEmbeddedOptions(
+            engineId: "durable-retry-test",
+            enablePersistentStorage: true);
+
+        var attempts = 0;
+        var delivered = new TaskCompletionSource<DrasiTriggerBatch>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var executor = new StubExecutor((data, _) =>
+        {
+            var current = Interlocked.Increment(ref attempts);
+            if (current == 1)
+            {
+                return Task.FromResult(CreateFunctionResult(succeeded: false, new InvalidOperationException("Simulated transient workflow error")));
+            }
+
+            delivered.TrySetResult((DrasiTriggerBatch)data.TriggerValue);
+            return Task.FromResult(CreateFunctionResult(succeeded: true));
+        });
+
+        var config = new DrasiTriggerConfiguration
+        {
+            ConnectionOptions = connOpts,
+            OperationId = "onInlineQueryChanged",
+            WorkflowName = "DurableFlow",
+            QueryId = "durable-q",
+            Language = QueryLanguage.Cypher,
+            Query = "MATCH (n:Item) RETURN n.id AS id",
+            Sources = ["items"],
+            IncludeInitialSnapshot = false,
+            MaxDeliveryRetries = 2,
+        };
+
+        using var listener = new DrasiTriggerListener(
+            executor,
+            config,
+            scope.BackendFactory,
+            NullLogger.Instance);
+
+        await listener.StartAsync(CancellationToken.None);
+        try
+        {
+            await using var lease = await scope.BackendFactory.AcquireAsync(connOpts);
+            Assert.True(lease.Backend.IsDurableCapable);
+
+            await lease.Backend.PushGraphChangeAsync("items", new SourceChange
+            {
+                Op = ChangeOp.Insert,
+                Id = "item-1",
+                Labels = ["Item"],
+                Properties = new JsonObject { ["id"] = "item-1" },
+            });
+
+            var batch = await delivered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(2, Volatile.Read(ref attempts));
+            Assert.Single(batch.Items);
+            Assert.Equal("item-1", batch.Items[0]["after"]?["id"]?.ToString());
+        }
+        finally
+        {
+            await listener.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task InitialSnapshotIsSuppressedByDefaultWhenQueryAlreadyHasRows()
+    {
+        await using var scope = new TempTestScope();
+        var connOpts = scope.CreateEmbeddedOptions(
+            engineId: "snapshot-suppress-test",
+            enablePersistentStorage: false);
+
+        await using var lease = await scope.BackendFactory.AcquireAsync(connOpts);
+        await lease.Backend.EnsureQueryAsync(
+            "preseeded-q",
+            "MATCH (n:Item) RETURN n.id AS id",
+            ["items"]);
+        await lease.Backend.PushGraphChangeAsync("items", new SourceChange
+        {
+            Op = ChangeOp.Insert,
+            Id = "seed-1",
+            Labels = ["Item"],
+            Properties = new JsonObject { ["id"] = "seed-1" },
+        });
+
+        // Wait until seed-1 is in GetQueryResults
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while ((await lease.Backend.GetQueryResultsAsync("preseeded-q")).Count == 0 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(25);
+        }
+
+        var receivedIds = new List<string>();
+        var secondSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var executor = new StubExecutor((data, _) =>
+        {
+            var batch = (DrasiTriggerBatch)data.TriggerValue;
+            foreach (var item in batch.Items)
+            {
+                var id = item["after"]?["id"]?.ToString() ?? "";
+                lock (receivedIds)
+                {
+                    receivedIds.Add(id);
+                }
+
+                if (id == "live-2")
+                {
+                    secondSeen.TrySetResult();
+                }
+            }
+
+            return Task.FromResult(CreateFunctionResult(succeeded: true));
+        });
+
+        using var listener = new DrasiTriggerListener(
+            executor,
+            new DrasiTriggerConfiguration
+            {
+                ConnectionOptions = connOpts,
+                OperationId = "onQueryResultChanged",
+                WorkflowName = "LiveOnlyFlow",
+                QueryId = "preseeded-q",
+                IncludeInitialSnapshot = false,
+            },
+            scope.BackendFactory,
+            NullLogger.Instance);
+
+        await listener.StartAsync(CancellationToken.None);
+        try
+        {
+            await lease.Backend.PushGraphChangeAsync("items", new SourceChange
+            {
+                Op = ChangeOp.Insert,
+                Id = "live-2",
+                Labels = ["Item"],
+                Properties = new JsonObject { ["id"] = "live-2" },
+            });
+
+            await secondSeen.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            lock (receivedIds)
+            {
+                Assert.DoesNotContain("seed-1", receivedIds);
+                Assert.Contains("live-2", receivedIds);
+            }
+        }
+        finally
+        {
+            await listener.StopAsync(CancellationToken.None);
+        }
+    }
+
+    private static FunctionResult CreateFunctionResult(bool succeeded, Exception? exception = null)
+    {
+        var ctor = typeof(FunctionResult).GetConstructor([typeof(bool)])
+            ?? typeof(FunctionResult).GetConstructor([typeof(Exception)]);
+        if (succeeded && typeof(FunctionResult).GetConstructor([typeof(bool)]) is { } boolCtor)
+        {
+            return (FunctionResult)boolCtor.Invoke([true]);
+        }
+
+        if (!succeeded && exception is not null && typeof(FunctionResult).GetConstructor([typeof(Exception)]) is { } exCtor)
+        {
+            return (FunctionResult)exCtor.Invoke([exception]);
+        }
+
+#pragma warning disable SYSLIB0050
+        var obj = (FunctionResult)FormatterServices.GetUninitializedObject(typeof(FunctionResult));
+#pragma warning restore SYSLIB0050
+        typeof(FunctionResult).GetProperty(nameof(FunctionResult.Succeeded))?.SetValue(obj, succeeded);
+        typeof(FunctionResult).GetProperty(nameof(FunctionResult.Exception))?.SetValue(obj, exception);
+        return obj;
+    }
+
+    private sealed class StubExecutor(Func<TriggeredFunctionData, CancellationToken, Task<FunctionResult>> handler)
+        : ITriggeredFunctionExecutor
+    {
+        public Task<FunctionResult> TryExecuteAsync(TriggeredFunctionData input, CancellationToken cancellationToken)
+            => handler(input, cancellationToken);
+    }
+}

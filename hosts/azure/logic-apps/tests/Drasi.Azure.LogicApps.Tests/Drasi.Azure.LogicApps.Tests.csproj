@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RollForward>LatestMajor</RollForward>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>Drasi.Azure.LogicApps.Tests</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="8.0.1" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi\Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.csproj" />
+    <ProjectReference Include="..\..\src\Drasi.Azure.LogicApps.Cli\Drasi.Azure.LogicApps.Cli.csproj" />
+    <ProjectReference Include="..\..\..\..\..\src\Drasi\Drasi.csproj" />
+  </ItemGroup>
+
+  <Import Project="..\..\..\..\..\build\CopyNativeLibrary.targets" />
+</Project>

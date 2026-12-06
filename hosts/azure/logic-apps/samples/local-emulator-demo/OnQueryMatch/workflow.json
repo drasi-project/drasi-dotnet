@@ -1,0 +1,44 @@
+{
+  "definition": {
+    "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+    "contentVersion": "1.0.0.0",
+    "triggers": {
+      "When_High_Temperature_Changes": {
+        "type": "ServiceProvider",
+        "inputs": {
+          "parameters": {
+            "queryId": "high-temperature",
+            "changeTypes": ["ADD", "UPDATE", "DELETE"],
+            "includeInitialSnapshot": false
+          },
+          "serviceProviderConfiguration": {
+            "connectionName": "drasi",
+            "operationId": "onQueryResultChanged",
+            "serviceProviderId": "/serviceProviders/drasi"
+          }
+        },
+        "splitOn": "@triggerOutputs()?['body']"
+      }
+    },
+    "actions": {
+      "Format_Diff": {
+        "type": "Compose",
+        "inputs": {
+          "changeType": "@triggerBody()?['type']",
+          "sensorId": "@coalesce(triggerBody()?['after']?['sensorId'], triggerBody()?['before']?['sensorId'])",
+          "beforeTemp": "@triggerBody()?['before']?['temperature']",
+          "afterTemp": "@triggerBody()?['after']?['temperature']",
+          "sequence": "@triggerBody()?['sequence']"
+        },
+        "runAfter": {}
+      }
+    },
+    "outputs": {
+      "diff": {
+        "type": "Object",
+        "value": "@outputs('Format_Diff')"
+      }
+    }
+  },
+  "kind": "Stateful"
+}

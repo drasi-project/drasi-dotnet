@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Start the local Logic Apps Standard + Drasi emulator demo.
+#
+# Modes:
+#   ./scripts/run-demo.sh          # Auto-selects local `func start` + Azurite if `func` is installed, else `docker compose --profile app`
+#   ./scripts/run-demo.sh func     # Azurite in Docker + local `func start` (VS Code F5 friendly)
+#   ./scripts/run-demo.sh docker   # Full Docker Compose (Azurite + containerized Logic Apps Standard host)
+
+set -euo pipefail
+
+demo_dir="$(cd "$(dirname "$0")/.." && pwd)"
+repo_root="$(cd "$demo_dir/../../../../.." && pwd)"
+mode="${1:-auto}"
+
+if [[ "$mode" == "auto" ]]; then
+  if command -v func >/dev/null 2>&1; then
+    mode="func"
+  else
+    mode="docker"
+  fi
+fi
+
+case "$mode" in
+  func)
+    echo "==> Starting Azurite storage emulator..."
+    docker compose -f "$demo_dir/docker-compose.yml" up -d --wait azurite
+
+    echo "==> Building native drasi_ffi and Logic Apps connector..."
+    cargo build --release --manifest-path "$repo_root/native/Cargo.toml"
+    dotnet build "$demo_dir/DemoWorkflows.csproj" -c Release --nologo
+
+    connector_out="$demo_dir/bin/Release/net8.0"
+    bundle_cache="$HOME/.azure-functions-core-tools/Functions/ExtensionBundles/Microsoft.Azure.Functions.ExtensionBundle.Workflows"
+    if [[ -d "$bundle_cache" ]]; then
+      echo "==> Registering Drasi connector into local ExtensionBundle.Workflows..."
+      dotnet run --project "$repo_root/hosts/azure/logic-apps/src/Drasi.Azure.LogicApps.Cli" -c Release --no-launch-profile -- \
+        register-bundle --bundle-root "$bundle_cache" --connector-dir "$connector_out" --verify
+    else
+      echo "==> Note: ExtensionBundle.Workflows cache not yet populated; first 'func start' will download it (re-run run-demo.sh once downloaded if needed)."
+    fi
+
+    echo "==> Starting Logic Apps Standard local host on http://localhost:${LOGICAPP_PORT:-7071} ..."
+    cd "$demo_dir"
+    FUNCTIONS_INPROC_NET8_ENABLED=1 func start --port "${LOGICAPP_PORT:-7071}"
+    ;;
+
+  docker)
+    echo "==> Starting Azurite + Logic Apps Standard container on http://localhost:${LOGICAPP_PORT:-7071} ..."
+    docker compose -f "$demo_dir/docker-compose.yml" --profile app up --build
+    ;;
+
+  *)
+    echo "Unknown mode '$mode' (expected: auto, func, or docker)" >&2
+    exit 1
+    ;;
+esac

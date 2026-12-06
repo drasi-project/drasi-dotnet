@@ -1,0 +1,12 @@
+<Project>
+  <Target Name="DrasiCopyNativeLibraryForLogicApps" AfterTargets="Build">
+    <ItemGroup>
+      <_DrasiNativeRuntimes Include="$(NuGetPackageRoot)drasi\**\runtimes\**\native\*" />
+    </ItemGroup>
+    <Copy
+      Condition="'@(_DrasiNativeRuntimes)' != ''"
+      SourceFiles="@(_DrasiNativeRuntimes)"
+      DestinationFiles="@(_DrasiNativeRuntimes->'$(OutputPath)runtimes\%(RecursiveDir)%(Filename)%(Extension)')"
+      SkipUnchangedFiles="true" />
+  </Target>
+</Project>

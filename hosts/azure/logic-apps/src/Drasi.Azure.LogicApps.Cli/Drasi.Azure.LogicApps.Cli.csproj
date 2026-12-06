@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RollForward>LatestMajor</RollForward>
+    <AssemblyName>dotnet-drasi-logicapps</AssemblyName>
+    <RootNamespace>Drasi.Azure.LogicApps.Cli</RootNamespace>
+    <PackageId>Drasi.Azure.LogicApps.Cli</PackageId>
+    <Version>0.3.0</Version>
+    <Description>CLI tool for registering the Drasi Logic Apps Standard built-in connector into ExtensionBundle.Workflows.</Description>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>dotnet-drasi-logicapps</ToolCommandName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Drasi.Azure.LogicApps.Tests" />
+  </ItemGroup>
+</Project>

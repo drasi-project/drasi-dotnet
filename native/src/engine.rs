@@ -43,6 +43,7 @@ pub struct EngineInner {
     pub core: DrasiLib,
     pub sources: Mutex<HashMap<String, Arc<CsharpSource>>>,
     pub plugins: Arc<PluginHost>,
+    state_store_provider: Option<Arc<crate::stores::ReleasableStateStoreProvider>>,
     wal_provider: Option<Arc<ReleasableWalProvider>>,
     default_plugin_dir: Mutex<Option<PathBuf>>,
     durable_capable: bool,
@@ -234,7 +235,7 @@ pub async fn create(id: String, options_json: Option<&str>) -> FfiResult<EngineH
         }
         None => (None, None),
     };
-    let (builder, secrets, wal_provider) = options
+    let (builder, secrets, state_store_provider, wal_provider) = options
         .apply(DrasiLib::builder().with_id(id.clone()), identity_provider)
         .await?;
     let core = builder.build().await.map_err(FfiError::engine)?;
@@ -245,6 +246,7 @@ pub async fn create(id: String, options_json: Option<&str>) -> FfiResult<EngineH
             core,
             sources: Mutex::new(HashMap::new()),
             plugins: Arc::new(PluginHost::new(secrets)),
+            state_store_provider,
             wal_provider,
             default_plugin_dir: Mutex::new(None),
             durable_capable,
@@ -437,6 +439,9 @@ pub async fn shutdown(handle: &EngineHandle) -> FfiResult<()> {
         return Ok(());
     }
     let result = handle.inner.core.shutdown().await.map_err(FfiError::engine);
+    if let Some(provider) = &handle.inner.state_store_provider {
+        provider.release().await;
+    }
     if let Some(provider) = &handle.inner.wal_provider {
         provider.release().await;
     }

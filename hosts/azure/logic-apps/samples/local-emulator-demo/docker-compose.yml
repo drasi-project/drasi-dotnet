@@ -1,0 +1,58 @@
+name: drasi-logicapps-emulator-demo
+
+services:
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:latest
+    command: "azurite --blobHost 0.0.0.0 --queueHost 0.0.0.0 --tableHost 0.0.0.0 --skipApiVersionCheck"
+    ports:
+      - "${AZURITE_BLOB_PORT:-10000}:10000"
+      - "${AZURITE_QUEUE_PORT:-10001}:10001"
+      - "${AZURITE_TABLE_PORT:-10002}:10002"
+    healthcheck:
+      test: ["CMD", "node", "-e", "const net=require('net');const s=net.connect(10000,'127.0.0.1',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  logicapp:
+    profiles: ["app"]
+    platform: linux/amd64
+    build:
+      context: ../../../../..
+      dockerfile: hosts/azure/logic-apps/docker/Dockerfile.logicapps-drasi
+      args:
+        NUGET_RESTORE_SOURCES: "${RestoreSources:-https://api.nuget.org/v3/index.json}"
+    depends_on:
+      azurite:
+        condition: service_healthy
+    ports:
+      - "${LOGICAPP_PORT:-7071}:80"
+    environment:
+      AzureWebJobsStorage: "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;QueueEndpoint=http://azurite:10001/devstoreaccount1;TableEndpoint=http://azurite:10002/devstoreaccount1;"
+      AzureWebJobsSecretStorageType: "files"
+      AzureWebJobsSecretStoragePath: "/azure-functions-host/Secrets"
+      FUNCTIONS_WORKER_RUNTIME: "dotnet"
+      FUNCTIONS_INPROC_NET8_ENABLED: "1"
+      DOTNET_EnableWriteXorExecute: "0"
+      AZURE_FUNCTIONS_ENVIRONMENT: "Development"
+      AzureFunctionsJobHost__extensionBundle__downloadPath: "/FuncExtensionBundles/Microsoft.Azure.Functions.ExtensionBundle.Workflows"
+      AzureFunctionsJobHost__extensionBundle__ensureLatest: "false"
+      WEBSITE_SITE_NAME: "drasi-emulator-demo"
+      WEBSITE_HOSTNAME: "localhost:${LOGICAPP_PORT:-7071}"
+      WORKFLOWS_SUBSCRIPTION_ID: "00000000-0000-0000-0000-000000000000"
+      WORKFLOWS_RESOURCE_GROUP_NAME: "local-emulator"
+      WORKFLOWS_LOCATION_NAME: "westus2"
+    volumes:
+      - ./host.json:/home/site/wwwroot/host.json:ro
+      - ./host-secrets.json:/tmp/host-secrets.json:ro
+      - ./connections.json:/home/site/wwwroot/connections.json:ro
+      - ./drasi.json:/home/site/wwwroot/drasi.json:ro
+      - ./IngestChange:/home/site/wwwroot/IngestChange:ro
+      - ./OnQueryMatch:/home/site/wwwroot/OnQueryMatch:ro
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        mkdir -p /azure-functions-host/Secrets
+        cp /tmp/host-secrets.json /azure-functions-host/Secrets/host.json
+        exec /azure-functions-host/Microsoft.Azure.WebJobs.Script.WebHost

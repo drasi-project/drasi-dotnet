@@ -1,0 +1,16 @@
+{
+  "id": "emulator-demo",
+  "sources": [
+    {
+      "id": "sensor-events"
+    }
+  ],
+  "queries": [
+    {
+      "id": "high-temperature",
+      "language": "cypher",
+      "query": "MATCH (s:Sensor) WHERE s.temperature > 75 RETURN s.id AS sensorId, s.temperature AS temperature",
+      "sources": ["sensor-events"]
+    }
+  ]
+}
