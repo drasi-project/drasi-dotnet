@@ -42,6 +42,23 @@ public sealed class ManifestAndSchemaTests
         Assert.Equal(TriggerType.Batch, onChanged.Properties.Trigger);
         Assert.Equal(RecurrenceType.None, onChanged.Properties.Manifest.Recurrence.Type);
         Assert.Contains("queryId", onChanged.Properties.Manifest.Inputs.Required);
+        Assert.Contains(
+            PayloadConfiguration.WorkflowAppLocation,
+            onChanged.Properties.Manifest.DynamicContent.PayloadConfiguration);
+
+        var wireManifest = JObject.Parse(Newtonsoft.Json.JsonConvert.SerializeObject(
+            onChanged.Properties.Manifest,
+            new Newtonsoft.Json.JsonSerializerSettings
+            {
+                NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore,
+                ContractResolver = new Newtonsoft.Json.Serialization.CamelCasePropertyNamesContractResolver(),
+            }));
+        Assert.Equal(
+            DrasiBrandConstants.Operations.ListQueriesDynamic,
+            wireManifest["inputs"]?["properties"]?["queryId"]?["x-ms-dynamic-list"]?["dynamicState"]?["operationId"]?.ToString());
+        Assert.Equal(
+            DrasiBrandConstants.Operations.GetTriggerDynamicSchema,
+            wireManifest["outputs"]?["properties"]?["body"]?["items"]?["x-ms-dynamic-properties"]?["dynamicState"]?["extension"]?["operationId"]?.ToString());
 
         var onInline = Assert.Single(expanded, o => o.Id == DrasiBrandConstants.Operations.OnInlineQueryChanged);
         Assert.Equal(RecurrenceType.None, onInline.Properties.Manifest.Recurrence.Type);
@@ -88,9 +105,18 @@ public sealed class ManifestAndSchemaTests
             connParams,
             TempTestScope.CreateRequest(new InsensitiveDictionary<JToken>(), appDir));
         Assert.Equal(HttpStatusCode.OK, listResp.HttpStatus);
+        var listItems = Assert.IsType<JArray>(listResp.Body);
         Assert.Contains(
-            listResp.Body["value"]!,
-            item => item["id"]?.ToString() == "active-items");
+            listItems,
+            item => item["value"]?.ToString() == "active-items"
+                 && item["displayName"]?.ToString() == "active-items");
+        Assert.Null(await scope.BackendFactory.TryAcquireExistingAsync(
+            new Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.Backends.DrasiConnectionOptions
+            {
+                EngineId = "schema-demo",
+                EnablePersistentStorage = false,
+                EnableLeaderElection = false,
+            }));
 
         var schemaResp = await provider.InvokeOperation(
             DrasiBrandConstants.Operations.GetTriggerDynamicSchema,
@@ -99,6 +125,7 @@ public sealed class ManifestAndSchemaTests
                 new InsensitiveDictionary<JToken> { ["queryId"] = "active-items" },
                 appDir));
         Assert.Equal(HttpStatusCode.OK, schemaResp.HttpStatus);
+        Assert.Null(schemaResp.Body["$ref"]);
 
         var afterProps = schemaResp.Body["properties"]?["after"]?["properties"] as JObject;
         var beforeProps = schemaResp.Body["properties"]?["before"]?["properties"] as JObject;

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 using Microsoft.Azure.Workflows.ServiceProviders.Abstractions;
+using Microsoft.Azure.Workflows.ServiceProviders.Abstractions.Entities;
 using Microsoft.WindowsAzure.ResourceStack.Common.Collections;
 using Microsoft.WindowsAzure.ResourceStack.Common.Swagger.Entities;
 using Newtonsoft.Json.Linq;
@@ -263,6 +264,7 @@ internal static class DrasiOperationsManifest
                 Trigger = TriggerType.Batch,
                 Recurrence = new RecurrenceSetting { Type = RecurrenceType.None },
                 InputsLocation = [InputsLocation.Inputs, InputsLocation.Parameters],
+                DynamicContent = CreateDefaultDynamicContent(),
                 Settings = CreateDefaultManifestSettings(OperationScope.Trigger),
                 Inputs = new SwaggerSchema
                 {
@@ -275,13 +277,7 @@ internal static class DrasiOperationsManifest
                             Type = SwaggerSchemaType.String,
                             Title = "Query ID",
                             Description = "Identifier of the registered continuous query to watch.",
-                            DynamicList = new SwaggerCustomDynamicList
-                            {
-                                OperationId = Operations.ListQueriesDynamic,
-                                ItemsPath = "value",
-                                ItemValuePath = "id",
-                                ItemTitlePath = "displayName",
-                            },
+                            DynamicList = CreateDynamicList(Operations.ListQueriesDynamic),
                         },
                         ["changeTypes"] = CreateChangeTypesSchema(),
                         ["includeInitialSnapshot"] = new SwaggerSchema
@@ -294,14 +290,16 @@ internal static class DrasiOperationsManifest
                     },
                 },
                 Outputs = QueryDynamicSchemaBuilder.BuildTriggerOutputsSchema(
-                    dynamicProperties: new SwaggerCustomDynamicProperties
-                    {
-                        OperationId = Operations.GetTriggerDynamicSchema,
-                        Parameters = new OrdinalDictionary<SwaggerCustomDynamicParameter>
+                    dynamicProperties: CreateDynamicProperties(
+                        Operations.GetTriggerDynamicSchema,
+                        new OrdinalDictionary<SwaggerCustomDynamicParameter>
                         {
-                            ["queryId"] = new SwaggerCustomDynamicParameter { ParameterReference = "queryId" },
-                        },
-                    }),
+                            ["queryId"] = new SwaggerCustomDynamicParameter
+                            {
+                                ParameterReference = "queryId",
+                                Required = true,
+                            },
+                        })),
             };
         }
 
@@ -341,6 +339,7 @@ internal static class DrasiOperationsManifest
                 Trigger = TriggerType.Batch,
                 Recurrence = new RecurrenceSetting { Type = RecurrenceType.None },
                 InputsLocation = [InputsLocation.Inputs, InputsLocation.Parameters],
+                DynamicContent = CreateDefaultDynamicContent(),
                 Settings = CreateDefaultManifestSettings(OperationScope.Trigger),
                 Inputs = new SwaggerSchema
                 {
@@ -363,13 +362,7 @@ internal static class DrasiOperationsManifest
                             Items = new SwaggerSchema
                             {
                                 Type = SwaggerSchemaType.String,
-                                DynamicList = new SwaggerCustomDynamicList
-                                {
-                                    OperationId = Operations.ListSourcesDynamic,
-                                    ItemsPath = "value",
-                                    ItemValuePath = "id",
-                                    ItemTitlePath = "displayName",
-                                },
+                                DynamicList = CreateDynamicList(Operations.ListSourcesDynamic),
                             },
                         },
                         ["queryId"] = new SwaggerSchema
@@ -396,15 +389,17 @@ internal static class DrasiOperationsManifest
                     },
                 },
                 Outputs = QueryDynamicSchemaBuilder.BuildTriggerOutputsSchema(
-                    dynamicProperties: new SwaggerCustomDynamicProperties
-                    {
-                        OperationId = Operations.GetTriggerDynamicSchema,
-                        Parameters = new OrdinalDictionary<SwaggerCustomDynamicParameter>
+                    dynamicProperties: CreateDynamicProperties(
+                        Operations.GetTriggerDynamicSchema,
+                        new OrdinalDictionary<SwaggerCustomDynamicParameter>
                         {
                             ["language"] = new SwaggerCustomDynamicParameter { ParameterReference = "language" },
-                            ["query"] = new SwaggerCustomDynamicParameter { ParameterReference = "query" },
-                        },
-                    }),
+                            ["query"] = new SwaggerCustomDynamicParameter
+                            {
+                                ParameterReference = "query",
+                                Required = true,
+                            },
+                        })),
             };
         }
 
@@ -422,14 +417,16 @@ internal static class DrasiOperationsManifest
         if (expandManifest)
         {
             var rowSchema = QueryDynamicSchemaBuilder.BuildRowSchema(null, title: "Result Row");
-            rowSchema.DynamicProperties = new SwaggerCustomDynamicProperties
-            {
-                OperationId = Operations.GetResultsDynamicSchema,
-                Parameters = new OrdinalDictionary<SwaggerCustomDynamicParameter>
+            rowSchema.DynamicProperties = CreateDynamicProperties(
+                Operations.GetResultsDynamicSchema,
+                new OrdinalDictionary<SwaggerCustomDynamicParameter>
                 {
-                    ["queryId"] = new SwaggerCustomDynamicParameter { ParameterReference = "queryId" },
-                },
-            };
+                    ["queryId"] = new SwaggerCustomDynamicParameter
+                    {
+                        ParameterReference = "queryId",
+                        Required = true,
+                    },
+                });
 
             op.Properties.Manifest = CreateActionManifest(
                 api,
@@ -444,13 +441,7 @@ internal static class DrasiOperationsManifest
                             Type = SwaggerSchemaType.String,
                             Title = "Query ID",
                             Description = "Identifier of the continuous query.",
-                            DynamicList = new SwaggerCustomDynamicList
-                            {
-                                OperationId = Operations.ListQueriesDynamic,
-                                ItemsPath = "value",
-                                ItemValuePath = "id",
-                                ItemTitlePath = "displayName",
-                            },
+                            DynamicList = CreateDynamicList(Operations.ListQueriesDynamic),
                         },
                     },
                 },
@@ -616,7 +607,11 @@ internal static class DrasiOperationsManifest
                             Type = SwaggerSchemaType.Array,
                             Title = "Source IDs",
                             Description = "Source IDs subscribed by the query.",
-                            Items = new SwaggerSchema { Type = SwaggerSchemaType.String },
+                            Items = new SwaggerSchema
+                            {
+                                Type = SwaggerSchemaType.String,
+                                DynamicList = CreateDynamicList(Operations.ListSourcesDynamic),
+                            },
                         },
                         ["waitForRunning"] = new SwaggerSchema
                         {
@@ -664,6 +659,7 @@ internal static class DrasiOperationsManifest
                             Type = SwaggerSchemaType.String,
                             Title = "Query ID",
                             Description = "Identifier of the continuous query to remove.",
+                            DynamicList = CreateDynamicList(Operations.ListQueriesDynamic),
                         },
                     },
                 },
@@ -756,6 +752,7 @@ internal static class DrasiOperationsManifest
         },
         Connector = api,
         InputsLocation = [InputsLocation.Inputs, InputsLocation.Parameters],
+        DynamicContent = CreateDefaultDynamicContent(),
         Settings = CreateDefaultManifestSettings(OperationScope.Action),
         Inputs = inputs,
         Outputs = new SwaggerSchema
@@ -766,6 +763,38 @@ internal static class DrasiOperationsManifest
                 ["body"] = bodySchema,
             },
         },
+    };
+
+    private static DynamicContent CreateDefaultDynamicContent() => new()
+    {
+        PayloadConfiguration = [PayloadConfiguration.Connection, PayloadConfiguration.WorkflowAppLocation],
+    };
+
+    private static DynamicStateCustomDynamicList CreateDynamicList(string operationId) => new()
+    {
+        DynamicState = new DynamicState
+        {
+            OperationId = operationId,
+            Parameters = new OrdinalDictionary<SwaggerCustomDynamicParameter>(),
+        },
+        Parameters = new OrdinalDictionary<SwaggerCustomDynamicParameter>(),
+    };
+
+    private static DynamicStateCustomDynamicProperties CreateDynamicProperties(
+        string operationId,
+        OrdinalDictionary<SwaggerCustomDynamicParameter> parameters,
+        bool? isInput = null) => new()
+    {
+        DynamicState = new DynamicState
+        {
+            IsInput = isInput,
+            Extension = new DynamicState
+            {
+                OperationId = operationId,
+                Parameters = new OrdinalDictionary<SwaggerCustomDynamicParameter>(),
+            },
+        },
+        Parameters = parameters,
     };
 
     private static OperationManifestSettings CreateDefaultManifestSettings(OperationScope scope) => new()

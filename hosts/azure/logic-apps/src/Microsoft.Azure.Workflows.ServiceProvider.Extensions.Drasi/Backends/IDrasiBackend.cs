@@ -80,4 +80,8 @@ public interface IDrasiBackendFactory : IAsyncDisposable
         DrasiConnectionOptions options,
         string? workflowAppLocation = null,
         CancellationToken cancellationToken = default);
+
+    Task<IDrasiBackendLease?> TryAcquireExistingAsync(
+        DrasiConnectionOptions options,
+        CancellationToken cancellationToken = default);
 }

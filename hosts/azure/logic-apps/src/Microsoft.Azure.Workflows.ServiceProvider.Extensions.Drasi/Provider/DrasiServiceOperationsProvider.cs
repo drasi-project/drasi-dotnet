@@ -369,6 +369,11 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
         return new ServiceOperationResponse(body, HttpStatusCode.OK);
     }
 
+    private static readonly JsonSerializerSettings SchemaJsonSettings = new()
+    {
+        NullValueHandling = NullValueHandling.Ignore,
+    };
+
     private async Task<ServiceOperationResponse> HandleListQueriesDynamicAsync(
         DrasiConnectionOptions connectionOptions,
         string? workflowAppLocation,
@@ -381,29 +386,35 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
         {
             if (seen.Add(id))
             {
-                items.Add(new JObject { ["id"] = id, ["displayName"] = id });
+                items.Add(new JObject { ["value"] = id, ["displayName"] = id });
             }
         }
 
         try
         {
-            await using var lease = await _backendFactory.AcquireAsync(connectionOptions, workflowAppLocation, ct)
+            var lease = await _backendFactory.TryAcquireExistingAsync(connectionOptions, ct)
                 .ConfigureAwait(false);
-            var running = await lease.Backend.ListQueriesAsync(ct).ConfigureAwait(false);
-            foreach (var q in running)
+            if (lease is not null)
             {
-                if (seen.Add(q.Id))
+                await using (lease.ConfigureAwait(false))
                 {
-                    items.Add(new JObject { ["id"] = q.Id, ["displayName"] = $"{q.Id} ({q.Status})" });
+                    var running = await lease.Backend.ListQueriesAsync(ct).ConfigureAwait(false);
+                    foreach (var q in running)
+                    {
+                        if (seen.Add(q.Id))
+                        {
+                            items.Add(new JObject { ["value"] = q.Id, ["displayName"] = $"{q.Id} ({q.Status})" });
+                        }
+                    }
                 }
             }
         }
         catch
         {
-            // Design-time fallback already populated from drasi.json when the engine is not started.
+            // Design-time list already populated from drasi.json without cold-starting the engine.
         }
 
-        return new ServiceOperationResponse(new JObject { ["value"] = items }, HttpStatusCode.OK);
+        return new ServiceOperationResponse(items, HttpStatusCode.OK);
     }
 
     private async Task<ServiceOperationResponse> HandleListSourcesDynamicAsync(
@@ -418,20 +429,26 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
         {
             if (seen.Add(id))
             {
-                items.Add(new JObject { ["id"] = id, ["displayName"] = id });
+                items.Add(new JObject { ["value"] = id, ["displayName"] = id });
             }
         }
 
         try
         {
-            await using var lease = await _backendFactory.AcquireAsync(connectionOptions, workflowAppLocation, ct)
+            var lease = await _backendFactory.TryAcquireExistingAsync(connectionOptions, ct)
                 .ConfigureAwait(false);
-            var running = await lease.Backend.ListSourcesAsync(ct).ConfigureAwait(false);
-            foreach (var s in running)
+            if (lease is not null)
             {
-                if (seen.Add(s.Id))
+                await using (lease.ConfigureAwait(false))
                 {
-                    items.Add(new JObject { ["id"] = s.Id, ["displayName"] = $"{s.Id} ({s.Status})" });
+                    var running = await lease.Backend.ListSourcesAsync(ct).ConfigureAwait(false);
+                    foreach (var s in running)
+                    {
+                        if (seen.Add(s.Id))
+                        {
+                            items.Add(new JObject { ["value"] = s.Id, ["displayName"] = $"{s.Id} ({s.Status})" });
+                        }
+                    }
                 }
             }
         }
@@ -439,7 +456,7 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
         {
         }
 
-        return new ServiceOperationResponse(new JObject { ["value"] = items }, HttpStatusCode.OK);
+        return new ServiceOperationResponse(items, HttpStatusCode.OK);
     }
 
     private async Task<ServiceOperationResponse> HandleDynamicSchemaAsync(
@@ -470,20 +487,26 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
         GraphSchema? graphSchema = null;
         try
         {
-            await using var lease = await _backendFactory.AcquireAsync(connectionOptions, workflowAppLocation, ct)
+            var lease = await _backendFactory.TryAcquireExistingAsync(connectionOptions, ct)
                 .ConfigureAwait(false);
-            graphSchema = await lease.Backend.GetGraphSchemaAsync(ct).ConfigureAwait(false);
+            if (lease is not null)
+            {
+                await using (lease.ConfigureAwait(false))
+                {
+                    graphSchema = await lease.Backend.GetGraphSchemaAsync(ct).ConfigureAwait(false);
+                }
+            }
         }
         catch
         {
-            // Optional enrichment only; Engine.DescribeQuery still extracts RETURN columns offline.
+            // Optional enrichment only; Engine.DescribeQuery extracts RETURN columns offline without starting sources.
         }
 
         var schema = isTriggerDiffSchema
             ? QueryDynamicSchemaBuilder.BuildDiffItemSchema(queryText, language, graphSchema)
             : QueryDynamicSchemaBuilder.BuildRowSchema(queryText, language, graphSchema, "Result Row");
 
-        var serialized = JObject.Parse(JsonConvert.SerializeObject(schema));
+        var serialized = JObject.Parse(JsonConvert.SerializeObject(schema, SchemaJsonSettings));
         return new ServiceOperationResponse(serialized, HttpStatusCode.OK);
     }
 

@@ -93,6 +93,30 @@ public sealed class DrasiBackendFactory : IDrasiBackendFactory
         }
     }
 
+    public async Task<IDrasiBackendLease?> TryAcquireExistingAsync(
+        DrasiConnectionOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var key = options.ComputeCacheKey();
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_entries.TryGetValue(key, out var existing) && !existing.Backend.FaultedToken.IsCancellationRequested)
+            {
+                return new Lease(existing);
+            }
+
+            return null;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     private async Task EvictFaultedEntryAsync(SharedEntry entry)
     {
         var disposeBackend = false;
