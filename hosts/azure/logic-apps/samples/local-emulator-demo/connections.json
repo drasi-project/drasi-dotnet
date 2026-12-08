@@ -5,7 +5,7 @@
       "parameterSetName": "embedded",
       "parameterValues": {
         "engineId": "order-fulfillment-demo",
-        "configPath": "drasi.json",
+        "configPath": "drasi.yaml",
         "enablePersistentStorage": true,
         "recoveryPolicy": "Strict",
         "enableLeaderElection": true

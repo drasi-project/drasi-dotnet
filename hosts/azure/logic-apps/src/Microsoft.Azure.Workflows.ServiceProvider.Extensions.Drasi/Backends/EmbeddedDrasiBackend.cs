@@ -17,6 +17,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Drasi;
 using Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.Hosting;
+using Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.Serialization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -401,47 +402,7 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
     }
 
     private JsonObject? LoadOptionalConfigJson(string? workflowAppLocation)
-    {
-        if (!string.IsNullOrWhiteSpace(_options.ConfigJson))
-        {
-            return JsonNode.Parse(_options.ConfigJson!, documentOptions: new JsonDocumentOptions
-            {
-                CommentHandling = JsonCommentHandling.Skip,
-                AllowTrailingCommas = true,
-            }) as JsonObject
-                ?? throw new ConfigException(DrasiErrorCodes.ConfigInvalid, "configJson must be a JSON object.");
-        }
-
-        var candidatePath = _options.ConfigPath;
-        if (string.IsNullOrWhiteSpace(candidatePath))
-        {
-            var defaultDrasiJson = _pathResolver.ResolveApplicationFilePath("drasi.json", workflowAppLocation);
-            if (!File.Exists(defaultDrasiJson))
-            {
-                return null;
-            }
-
-            candidatePath = defaultDrasiJson;
-        }
-        else
-        {
-            candidatePath = _pathResolver.ResolveApplicationFilePath(candidatePath!, workflowAppLocation);
-            if (!File.Exists(candidatePath))
-            {
-                throw new FileNotFoundException(
-                    $"Drasi configuration file '{_options.ConfigPath}' was not found at '{candidatePath}'.",
-                    candidatePath);
-            }
-        }
-
-        var raw = File.ReadAllText(candidatePath);
-        return JsonNode.Parse(raw, documentOptions: new JsonDocumentOptions
-        {
-            CommentHandling = JsonCommentHandling.Skip,
-            AllowTrailingCommas = true,
-        }) as JsonObject
-            ?? throw new ConfigException(DrasiErrorCodes.ConfigInvalid, $"'{candidatePath}' must contain a JSON object.");
-    }
+        => DrasiConfigReader.LoadOptional(_options, _pathResolver, workflowAppLocation, throwOnError: true);
 
     private EngineOptions BuildEngineOptions(
         JsonObject? configObj,

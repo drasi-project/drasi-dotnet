@@ -1,0 +1,104 @@
+# Copyright 2026 The Drasi Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+id: order-fulfillment-demo
+
+plugins:
+  - source/postgres
+  - bootstrap/postgres
+  - source/mysql
+  - bootstrap/mysql
+
+sources:
+  - kind: postgres
+    id: orders-db
+    host: ${POSTGRES_HOST:-localhost}
+    port: ${POSTGRES_PORT:-5844}
+    database: Commerce
+    user: drasi_user
+    password: drasi_password
+    sslMode: prefer
+    tables:
+      - orders
+    slotName: drasi_fulfillment_slot
+    publicationName: drasi_orders_pub
+    tableKeys:
+      - table: orders
+        keyColumns: [id]
+    bootstrap:
+      kind: postgres
+      host: ${POSTGRES_HOST:-localhost}
+      port: ${POSTGRES_PORT:-5844}
+      database: Commerce
+      user: drasi_user
+      password: drasi_password
+      sslMode: prefer
+      tables:
+        - orders
+      slotName: drasi_fulfillment_slot
+      publicationName: drasi_orders_pub
+      tableKeys:
+        - table: orders
+          keyColumns: [id]
+
+  - kind: mysql
+    id: warehouse-db
+    host: ${MYSQL_HOST:-localhost}
+    port: ${MYSQL_PORT:-3320}
+    database: Warehouse
+    user: drasi_user
+    password: drasi_password
+    sslMode: disabled
+    tables:
+      - inventory
+    tableKeys:
+      - table: inventory
+        keyColumns: [sku]
+    bootstrap:
+      kind: mysql
+      host: ${MYSQL_HOST:-localhost}
+      port: ${MYSQL_PORT:-3320}
+      database: Warehouse
+      user: drasi_user
+      password: drasi_password
+      sslMode: disabled
+      tables:
+        - inventory
+      tableKeys:
+        - table: inventory
+          keyColumns: [sku]
+
+queries:
+  - id: orders-ready-to-ship
+    language: cypher
+    sources:
+      - orders-db
+      - warehouse-db
+    joins:
+      - id: FULFILLED_FROM
+        keys:
+          - label: orders
+            property: sku
+          - label: inventory
+            property: sku
+    query: |
+      MATCH (o:orders)-[:FULFILLED_FROM]->(i:inventory)
+      WHERE o.status = 'paid' AND i.on_hand >= o.quantity
+      RETURN
+        o.id AS orderId,
+        o.customer_name AS customerName,
+        o.sku AS sku,
+        o.quantity AS quantity,
+        i.warehouse AS warehouse,
+        i.on_hand AS availableStock

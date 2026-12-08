@@ -104,7 +104,7 @@ services:
       - ./host.json:/home/site/wwwroot/host.json:ro
       - ./host-secrets.json:/tmp/host-secrets.json:ro
       - ./connections.json:/home/site/wwwroot/connections.json:ro
-      - ./drasi.json:/home/site/wwwroot/drasi.json:ro
+      - ./drasi.yaml:/home/site/wwwroot/drasi.yaml:ro
       - ./FulfillOrder:/home/site/wwwroot/FulfillOrder:ro
     entrypoint:
       - /bin/bash

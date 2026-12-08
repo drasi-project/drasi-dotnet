@@ -563,37 +563,7 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
     }
 
     private JsonObject? TryReadStaticConfig(DrasiConnectionOptions options, string? workflowAppLocation)
-    {
-        try
-        {
-            if (!string.IsNullOrWhiteSpace(options.ConfigJson))
-            {
-                return JsonNode.Parse(options.ConfigJson!, documentOptions: new JsonDocumentOptions
-                {
-                    CommentHandling = JsonCommentHandling.Skip,
-                    AllowTrailingCommas = true,
-                }) as JsonObject;
-            }
-
-            var path = _pathResolver.ResolveApplicationFilePath(
-                string.IsNullOrWhiteSpace(options.ConfigPath) ? "drasi.json" : options.ConfigPath!,
-                workflowAppLocation);
-            if (!File.Exists(path))
-            {
-                return null;
-            }
-
-            return JsonNode.Parse(File.ReadAllText(path), documentOptions: new JsonDocumentOptions
-            {
-                CommentHandling = JsonCommentHandling.Skip,
-                AllowTrailingCommas = true,
-            }) as JsonObject;
-        }
-        catch
-        {
-            return null;
-        }
-    }
+        => DrasiConfigReader.LoadOptional(options, _pathResolver, workflowAppLocation, throwOnError: false);
 
     private static string RequireNonEmptyString(
         string operationId,

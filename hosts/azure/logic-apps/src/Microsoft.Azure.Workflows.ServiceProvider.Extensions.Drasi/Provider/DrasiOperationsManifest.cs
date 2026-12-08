@@ -120,7 +120,7 @@ internal static class DrasiOperationsManifest
             UIDefinition = new UIDefinition
             {
                 DisplayName = "Configuration file path",
-                Description = "Optional relative or absolute path to drasi.json (defaults to drasi.json if present).",
+                Description = "Optional relative or absolute path to drasi.yaml or drasi.json (auto-discovers drasi.yaml, drasi.yml, or drasi.json if omitted).",
                 Constraints = new Constraints
                 {
                     Required = "false",

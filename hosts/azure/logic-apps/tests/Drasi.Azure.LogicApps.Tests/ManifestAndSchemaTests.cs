@@ -148,4 +148,66 @@ public sealed class ManifestAndSchemaTests
         Assert.True(schema.Properties.ContainsKey("after"));
         Assert.True(schema.Properties.ContainsKey("before"));
     }
+
+    [Fact]
+    public async Task YamlConfigAutoDiscoversDrasiYamlAndBootsEmbeddedEngineAndSchemas()
+    {
+        await using var scope = new TempTestScope();
+        var appDir = Path.Combine(scope.RootDirectory, "yaml-app");
+        Directory.CreateDirectory(appDir);
+        File.WriteAllText(
+            Path.Combine(appDir, "drasi.yaml"),
+            """
+            id: yaml-demo
+            sources:
+              - id: item-events
+                autoStart: true
+            queries:
+              - id: matching-items
+                language: cypher
+                sources: [item-events]
+                query: |
+                  MATCH (n:Item)
+                  WHERE n.score > 10
+                  RETURN n.id AS itemId, n.score AS itemScore
+            """);
+
+        var provider = new DrasiServiceOperationsProvider(scope.BackendFactory, scope.PathResolver);
+        var connParams = new InsensitiveDictionary<JToken>
+        {
+            ["engineId"] = "yaml-demo",
+            ["enablePersistentStorage"] = false,
+            ["enableLeaderElection"] = false,
+        };
+
+        var listResp = await provider.InvokeOperation(
+            DrasiBrandConstants.Operations.ListQueriesDynamic,
+            connParams,
+            TempTestScope.CreateRequest(new InsensitiveDictionary<JToken>(), appDir));
+        var listItems = Assert.IsType<JArray>(listResp.Body);
+        Assert.Contains(listItems, x => x["value"]?.ToString() == "matching-items");
+
+        var schemaResp = await provider.InvokeOperation(
+            DrasiBrandConstants.Operations.GetTriggerDynamicSchema,
+            connParams,
+            TempTestScope.CreateRequest(
+                new InsensitiveDictionary<JToken> { ["queryId"] = "matching-items" },
+                appDir));
+        var afterProps = schemaResp.Body["properties"]?["after"]?["properties"] as JObject;
+        Assert.NotNull(afterProps);
+        Assert.True(afterProps!.ContainsKey("itemId"));
+        Assert.True(afterProps.ContainsKey("itemScore"));
+
+        // Verify EmbeddedDrasiBackend also boots and executes queries from drasi.yaml
+        await using var lease = await scope.BackendFactory.AcquireAsync(
+            new Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.Backends.DrasiConnectionOptions
+            {
+                EngineId = "yaml-demo",
+                EnablePersistentStorage = false,
+                EnableLeaderElection = false,
+            },
+            appDir);
+        var queries = await lease.Backend.ListQueriesAsync();
+        Assert.Contains(queries, q => q.Id == "matching-items");
+    }
 }
