@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Start the local Logic Apps Standard + Drasi emulator demo.
+# Start the local Logic Apps Standard + Drasi Order Fulfillment emulator demo
+# (PostgreSQL CDC + MySQL CDC cross-database join -> FulfillOrder workflow).
 #
 # Modes:
-#   ./scripts/run-demo.sh          # Auto-selects local `func start` + Azurite if `func` is installed, else `docker compose --profile app`
-#   ./scripts/run-demo.sh func     # Azurite in Docker + local `func start` (VS Code F5 friendly)
-#   ./scripts/run-demo.sh docker   # Full Docker Compose (Azurite + containerized Logic Apps Standard host)
+#   ./scripts/run-demo.sh          # Auto-selects local `func start` if `func` is installed, else `docker compose --profile app`
+#   ./scripts/run-demo.sh func     # Azurite + Postgres + MySQL in Docker + local `func start` (VS Code F5 friendly)
+#   ./scripts/run-demo.sh docker   # Full Docker Compose (Azurite + Postgres + MySQL + containerized Logic Apps Standard host)
 
 set -euo pipefail
 
@@ -22,8 +23,8 @@ fi
 
 case "$mode" in
   func)
-    echo "==> Starting Azurite storage emulator..."
-    docker compose -f "$demo_dir/docker-compose.yml" up -d --wait azurite
+    echo "==> Starting Azurite, PostgreSQL (Commerce), and MySQL (Warehouse)..."
+    docker compose -f "$demo_dir/docker-compose.yml" up -d --wait azurite postgres mysql
 
     echo "==> Building native drasi_ffi and Logic Apps connector..."
     cargo build --release --manifest-path "$repo_root/native/Cargo.toml"
@@ -45,7 +46,7 @@ case "$mode" in
     ;;
 
   docker)
-    echo "==> Starting Azurite + Logic Apps Standard container on http://localhost:${LOGICAPP_PORT:-7071} ..."
+    echo "==> Starting Azurite + PostgreSQL + MySQL + Logic Apps Standard container on http://localhost:${LOGICAPP_PORT:-7071} ..."
     docker compose -f "$demo_dir/docker-compose.yml" --profile app up --build
     ;;
 

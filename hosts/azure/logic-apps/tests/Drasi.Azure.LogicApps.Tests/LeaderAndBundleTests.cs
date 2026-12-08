@@ -103,6 +103,7 @@ public sealed class LeaderAndBundleTests
         try
         {
             File.WriteAllText(Path.Combine(smbPlugins, "drasi-plugins.lock"), "{}");
+            File.WriteAllText(Path.Combine(smbPlugins, "plugins.lock"), "{}");
             File.WriteAllBytes(Path.Combine(smbPlugins, "libdrasi_source_mock.so"), [1, 2, 3, 4]);
             File.WriteAllText(Path.Combine(smbPlugins, "README.txt"), "ignored");
 
@@ -110,8 +111,65 @@ public sealed class LeaderAndBundleTests
             var stagedDir = resolver.StagePluginsToLocalTemp(smbPlugins, "eng1");
 
             Assert.True(File.Exists(Path.Combine(stagedDir, "drasi-plugins.lock")));
+            Assert.True(File.Exists(Path.Combine(stagedDir, "plugins.lock")));
             Assert.True(File.Exists(Path.Combine(stagedDir, "libdrasi_source_mock.so")));
             Assert.False(File.Exists(Path.Combine(stagedDir, "README.txt")));
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task EmbeddedBackendInfersPluginReferencesAndPlatformFilenamesFromConfig()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "drasi-plugin-ref-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var resolver = new DrasiStoragePathResolver(rootOverride: tempRoot);
+            var opts = new DrasiConnectionOptions
+            {
+                Mode = DrasiBackendMode.Embedded,
+                EngineId = "plugin-ref-test",
+                EnableLeaderElection = false,
+            };
+            await using var backend = new EmbeddedDrasiBackend(
+                opts,
+                resolver,
+                new DrasiLeaderCoordinator(lockManager: null));
+
+            var config = System.Text.Json.Nodes.JsonNode.Parse("""
+                {
+                  "id": "plugin-ref-test",
+                  "plugins": ["secret-store/env"],
+                  "sources": [
+                    { "kind": "csharp", "id": "inproc" },
+                    { "kind": "postgres", "id": "src-a", "bootstrap": { "kind": "postgres" } },
+                    { "kind": "mysql", "id": "src-b", "bootstrap": { "kind": "mysql" } }
+                  ],
+                  "reactions": [
+                    { "kind": "log", "id": "rx-a", "queryIds": ["q1"] }
+                  ]
+                }
+                """)!.AsObject();
+
+            var paths = resolver.ResolveStorePaths("plugin-ref-test");
+            var refs = backend.CollectRequiredPluginReferences(config, paths);
+
+            Assert.Contains("secret-store/env", refs);
+            Assert.Contains("source/postgres", refs);
+            Assert.Contains("bootstrap/postgres", refs);
+            Assert.Contains("source/mysql", refs);
+            Assert.Contains("bootstrap/mysql", refs);
+            Assert.Contains("reaction/log", refs);
+            Assert.DoesNotContain("source/csharp", refs);
+
+            Assert.True(EmbeddedDrasiBackend.TryInferExpectedPluginFilename(
+                "ghcr.io/drasi-project/source/postgres:0.2.9-linux-amd64@sha256:abcd",
+                out var inferredName));
+            Assert.Contains("drasi_source_postgres", inferredName, StringComparison.Ordinal);
         }
         finally
         {

@@ -102,10 +102,13 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
 
             var storePaths = _pathResolver.ResolveStorePaths(effectiveId, _options.LocalStorageDirectory);
             var engineOptions = BuildEngineOptions(configObj, effectiveId, storePaths);
+            await EnsureRequiredPluginsPulledAsync(configObj, engineOptions, storePaths, cancellationToken)
+                .ConfigureAwait(false);
 
             Engine engine;
             if (configObj is not null)
             {
+                configObj.Remove("plugins");
                 RewriteSmbStorePaths(configObj, storePaths);
                 engine = await Engine.FromConfigAsync(configObj, engineOptions, cancellationToken)
                     .ConfigureAwait(false);
@@ -118,18 +121,6 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
 
             try
             {
-                if (_options.InstallPluginsFromLockfile)
-                {
-                    var lockfilePath = Path.Combine(storePaths.StagedPluginsDirectoryPath, "drasi-plugins.lock");
-                    if (File.Exists(lockfilePath))
-                    {
-                        await engine.InstallFromLockfileAsync(
-                            storePaths.StagedPluginsDirectoryPath,
-                            load: true,
-                            cancellationToken).ConfigureAwait(false);
-                    }
-                }
-
                 if (!await engine.IsRunningAsync(cancellationToken).ConfigureAwait(false))
                 {
                     await engine.StartAsync(cancellationToken).ConfigureAwait(false);
@@ -506,6 +497,154 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
         }
 
         return opts;
+    }
+
+    private async Task EnsureRequiredPluginsPulledAsync(
+        JsonObject? configObj,
+        EngineOptions engineOptions,
+        DrasiLocalStorePaths storePaths,
+        CancellationToken cancellationToken)
+    {
+        var pluginRefs = CollectRequiredPluginReferences(configObj, storePaths);
+        if (pluginRefs.Count == 0)
+        {
+            return;
+        }
+
+        var targetDir = engineOptions.PluginsDir ?? storePaths.StagedPluginsDirectoryPath;
+        Directory.CreateDirectory(targetDir);
+
+        foreach (var reference in pluginRefs)
+        {
+            if (TryInferExpectedPluginFilename(reference, out var expectedFile)
+                && File.Exists(Path.Combine(targetDir, expectedFile)))
+            {
+                continue;
+            }
+
+            _logger.LogInformation("Resolving Drasi plugin '{Reference}' into '{TargetDir}'...", reference, targetDir);
+            var resolved = await Engine.ResolvePluginAsync(reference, cancellationToken).ConfigureAwait(false);
+            var fileName = BuildPluginFileName(resolved.PluginType, resolved.Kind);
+            if (!File.Exists(Path.Combine(targetDir, fileName)))
+            {
+                await Engine.PullPluginAsync(
+                    resolved.Reference,
+                    targetDir,
+                    fileName,
+                    verify: false,
+                    requireSigned: false,
+                    trustedIdentities: null,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        engineOptions.PluginsDir = targetDir;
+        if (configObj is not null)
+        {
+            configObj["pluginsDir"] = targetDir;
+            configObj.Remove("plugins_dir");
+        }
+    }
+
+    internal HashSet<string> CollectRequiredPluginReferences(
+        JsonObject? configObj,
+        DrasiLocalStorePaths storePaths)
+    {
+        var pluginRefs = new HashSet<string>(StringComparer.Ordinal);
+
+        if (_options.InstallPluginsFromLockfile)
+        {
+            var lockfilePath = Path.Combine(storePaths.StagedPluginsDirectoryPath, "plugins.lock");
+            if (File.Exists(lockfilePath))
+            {
+                foreach (var locked in Engine.ReadLockfile(storePaths.StagedPluginsDirectoryPath))
+                {
+                    if (!string.IsNullOrWhiteSpace(locked.Reference))
+                    {
+                        pluginRefs.Add(locked.Reference);
+                    }
+                }
+            }
+        }
+
+        if (configObj is not null)
+        {
+            if (configObj["plugins"] is JsonArray explicitPlugins)
+            {
+                foreach (var item in explicitPlugins)
+                {
+                    var text = item?.GetValue<string>();
+                    if (!string.IsNullOrWhiteSpace(text))
+                    {
+                        pluginRefs.Add(text!.Trim());
+                    }
+                }
+            }
+
+            if (configObj["sources"] is JsonArray sources)
+            {
+                foreach (var src in sources.OfType<JsonObject>())
+                {
+                    var kind = src["kind"]?.GetValue<string>();
+                    if (!string.IsNullOrWhiteSpace(kind) && !string.Equals(kind, "csharp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        pluginRefs.Add($"source/{kind}");
+                    }
+
+                    var bootstrapKind = (src["bootstrap"] as JsonObject)?["kind"]?.GetValue<string>();
+                    if (!string.IsNullOrWhiteSpace(bootstrapKind))
+                    {
+                        pluginRefs.Add($"bootstrap/{bootstrapKind}");
+                    }
+                }
+            }
+
+            if (configObj["reactions"] is JsonArray reactions)
+            {
+                foreach (var rx in reactions.OfType<JsonObject>())
+                {
+                    var kind = rx["kind"]?.GetValue<string>();
+                    if (!string.IsNullOrWhiteSpace(kind) && !string.Equals(kind, "csharp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        pluginRefs.Add($"reaction/{kind}");
+                    }
+                }
+            }
+        }
+
+        return pluginRefs;
+    }
+
+    internal static bool TryInferExpectedPluginFilename(string reference, out string fileName)
+    {
+        fileName = string.Empty;
+        var clean = reference.Split('@')[0].Split(':')[0];
+        var parts = clean.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 2)
+        {
+            return false;
+        }
+
+        var pluginType = parts[^2];
+        var kind = parts[^1];
+        fileName = BuildPluginFileName(pluginType, kind);
+        return true;
+    }
+
+    private static string BuildPluginFileName(string pluginType, string kind)
+    {
+        var stem = $"drasi_{pluginType.Replace('-', '_')}_{kind.Replace('-', '_')}";
+        if (OperatingSystem.IsWindows())
+        {
+            return $"{stem}.dll";
+        }
+
+        if (OperatingSystem.IsMacOS())
+        {
+            return $"lib{stem}.dylib";
+        }
+
+        return $"lib{stem}.so";
     }
 
     private static void RewriteSmbStorePaths(JsonObject configObj, DrasiLocalStorePaths storePaths)

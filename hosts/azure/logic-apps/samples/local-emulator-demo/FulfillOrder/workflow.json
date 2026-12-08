@@ -3,11 +3,11 @@
     "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
     "contentVersion": "1.0.0.0",
     "triggers": {
-      "When_High_Temperature_Changes": {
+      "When_Order_Is_Ready_To_Ship": {
         "type": "ServiceProvider",
         "inputs": {
           "parameters": {
-            "queryId": "high-temperature",
+            "queryId": "orders-ready-to-ship",
             "changeTypes": ["ADD", "UPDATE", "DELETE"],
             "includeInitialSnapshot": false
           },
@@ -21,22 +21,25 @@
       }
     },
     "actions": {
-      "Format_Diff": {
+      "Build_Fulfillment_Dispatch": {
         "type": "Compose",
         "inputs": {
-          "changeType": "@triggerBody()?['type']",
-          "sensorId": "@coalesce(triggerBody()?['after']?['sensorId'], triggerBody()?['before']?['sensorId'])",
-          "beforeTemp": "@triggerBody()?['before']?['temperature']",
-          "afterTemp": "@triggerBody()?['after']?['temperature']",
+          "event": "@triggerBody()?['type']",
+          "orderId": "@coalesce(triggerBody()?['after']?['orderId'], triggerBody()?['before']?['orderId'])",
+          "customerName": "@coalesce(triggerBody()?['after']?['customerName'], triggerBody()?['before']?['customerName'])",
+          "sku": "@coalesce(triggerBody()?['after']?['sku'], triggerBody()?['before']?['sku'])",
+          "quantity": "@coalesce(triggerBody()?['after']?['quantity'], triggerBody()?['before']?['quantity'])",
+          "warehouse": "@coalesce(triggerBody()?['after']?['warehouse'], triggerBody()?['before']?['warehouse'])",
+          "availableStock": "@triggerBody()?['after']?['availableStock']",
           "sequence": "@triggerBody()?['sequence']"
         },
         "runAfter": {}
       }
     },
     "outputs": {
-      "diff": {
+      "fulfillment": {
         "type": "Object",
-        "value": "@outputs('Format_Diff')"
+        "value": "@outputs('Build_Fulfillment_Dispatch')"
       }
     }
   },

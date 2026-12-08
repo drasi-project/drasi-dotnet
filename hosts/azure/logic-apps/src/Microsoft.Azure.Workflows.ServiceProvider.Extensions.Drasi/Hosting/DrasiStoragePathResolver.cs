@@ -115,7 +115,8 @@ public sealed class DrasiStoragePathResolver
             var name = Path.GetFileName(file);
             var ext = Path.GetExtension(name);
             var isPluginArtifact =
-                string.Equals(name, "drasi-plugins.lock", StringComparison.OrdinalIgnoreCase)
+                string.Equals(name, "plugins.lock", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "drasi-plugins.lock", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(ext, ".dll", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(ext, ".so", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(ext, ".dylib", StringComparison.OrdinalIgnoreCase);

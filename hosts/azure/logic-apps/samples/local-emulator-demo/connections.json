@@ -4,7 +4,7 @@
       "displayName": "Embedded Drasi Engine",
       "parameterSetName": "embedded",
       "parameterValues": {
-        "engineId": "emulator-demo",
+        "engineId": "order-fulfillment-demo",
         "configPath": "drasi.json",
         "enablePersistentStorage": true,
         "recoveryPolicy": "Strict",

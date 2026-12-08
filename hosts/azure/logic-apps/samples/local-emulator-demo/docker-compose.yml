@@ -14,6 +14,56 @@ services:
       timeout: 3s
       retries: 10
 
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres_password
+      POSTGRES_DB: Commerce
+    command:
+      - "postgres"
+      - "-c"
+      - "wal_level=logical"
+      - "-c"
+      - "max_replication_slots=10"
+      - "-c"
+      - "max_wal_senders=10"
+    ports:
+      - "${POSTGRES_PORT:-5844}:5432"
+    volumes:
+      - ./database/postgres-init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U drasi_user -d Commerce"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: root_password
+      MYSQL_DATABASE: Warehouse
+      MYSQL_USER: drasi_user
+      MYSQL_PASSWORD: drasi_password
+    command:
+      - "--server-id=1"
+      - "--log-bin=mysql-bin"
+      - "--binlog-format=ROW"
+      - "--binlog-row-image=FULL"
+      - "--binlog-row-metadata=FULL"
+      - "--gtid-mode=ON"
+      - "--enforce-gtid-consistency=ON"
+      - "--default-authentication-plugin=mysql_native_password"
+    ports:
+      - "${MYSQL_PORT:-3320}:3306"
+    volumes:
+      - ./database/mysql-init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -proot_password --silent && mysql -h 127.0.0.1 -udrasi_user -pdrasi_password Warehouse -e 'SELECT 1 FROM inventory LIMIT 1' >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
   logicapp:
     profiles: ["app"]
     platform: linux/amd64
@@ -24,6 +74,10 @@ services:
         NUGET_RESTORE_SOURCES: "${RestoreSources:-https://api.nuget.org/v3/index.json}"
     depends_on:
       azurite:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      mysql:
         condition: service_healthy
     ports:
       - "${LOGICAPP_PORT:-7071}:80"
@@ -37,6 +91,10 @@ services:
       AZURE_FUNCTIONS_ENVIRONMENT: "Development"
       AzureFunctionsJobHost__extensionBundle__downloadPath: "/FuncExtensionBundles/Microsoft.Azure.Functions.ExtensionBundle.Workflows"
       AzureFunctionsJobHost__extensionBundle__ensureLatest: "false"
+      POSTGRES_HOST: "postgres"
+      POSTGRES_PORT: "5432"
+      MYSQL_HOST: "mysql"
+      MYSQL_PORT: "3306"
       WEBSITE_SITE_NAME: "drasi-emulator-demo"
       WEBSITE_HOSTNAME: "localhost:${LOGICAPP_PORT:-7071}"
       WORKFLOWS_SUBSCRIPTION_ID: "00000000-0000-0000-0000-000000000000"
@@ -47,8 +105,7 @@ services:
       - ./host-secrets.json:/tmp/host-secrets.json:ro
       - ./connections.json:/home/site/wwwroot/connections.json:ro
       - ./drasi.json:/home/site/wwwroot/drasi.json:ro
-      - ./IngestChange:/home/site/wwwroot/IngestChange:ro
-      - ./OnQueryMatch:/home/site/wwwroot/OnQueryMatch:ro
+      - ./FulfillOrder:/home/site/wwwroot/FulfillOrder:ro
     entrypoint:
       - /bin/bash
       - -c
