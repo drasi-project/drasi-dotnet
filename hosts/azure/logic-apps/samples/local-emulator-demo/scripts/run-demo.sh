@@ -13,8 +13,19 @@ demo_dir="$(cd "$(dirname "$0")/.." && pwd)"
 repo_root="$(cd "$demo_dir/../../../../.." && pwd)"
 mode="${1:-auto}"
 
+func_bin=""
+if command -v func >/dev/null 2>&1; then
+  func_bin="$(command -v func)"
+elif [[ -x "$HOME/.azurelogicapps/dependencies/FuncCoreTools/func" ]]; then
+  func_bin="$HOME/.azurelogicapps/dependencies/FuncCoreTools/func"
+fi
+
+if [[ -d "$HOME/.azurelogicapps/dependencies/DotNetSDK" ]]; then
+  export PATH="$PATH:$HOME/.azurelogicapps/dependencies/DotNetSDK"
+fi
+
 if [[ "$mode" == "auto" ]]; then
-  if command -v func >/dev/null 2>&1; then
+  if [[ -n "$func_bin" ]]; then
     mode="func"
   else
     mode="docker"
@@ -23,6 +34,11 @@ fi
 
 case "$mode" in
   func)
+    if [[ -z "$func_bin" ]]; then
+      echo "ERROR: Azure Functions Core Tools ('func') not found on PATH or in ~/.azurelogicapps/dependencies/FuncCoreTools." >&2
+      exit 1
+    fi
+
     echo "==> Starting Azurite, PostgreSQL (Commerce), and MySQL (Warehouse)..."
     docker compose -f "$demo_dir/docker-compose.yml" up -d --wait azurite postgres mysql
 
@@ -41,8 +57,12 @@ case "$mode" in
     fi
 
     echo "==> Starting Logic Apps Standard local host on http://localhost:${LOGICAPP_PORT:-7071} ..."
+    if [[ "$(uname -s)" == "Darwin" ]] && [[ -f "$(dirname "$func_bin")/in-proc8/func" ]]; then
+      codesign -v "$(dirname "$func_bin")/in-proc8/func" >/dev/null 2>&1 || \
+        codesign --force --sign - "$(dirname "$func_bin")/in-proc8/func" >/dev/null 2>&1 || true
+    fi
     cd "$demo_dir"
-    FUNCTIONS_INPROC_NET8_ENABLED=1 func start --port "${LOGICAPP_PORT:-7071}"
+    FUNCTIONS_INPROC_NET8_ENABLED=1 "$func_bin" start --port "${LOGICAPP_PORT:-7071}"
     ;;
 
   docker)
