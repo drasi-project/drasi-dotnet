@@ -296,11 +296,16 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
 
         if (durable && _durableCapable)
         {
+            // CsharpReaction streams live diffs (needs_snapshot_on_fresh_start=false), which
+            // drasi-lib pairs with Strict or AutoSkipGap (SkipGap) on epoch/gap recovery.
+            var effectivePolicy = recoveryPolicy == RecoveryPolicy.AutoReset
+                ? RecoveryPolicy.SkipGap
+                : recoveryPolicy;
             await engine.AddDurableReactionAsync(
                 subscriptionId,
                 [queryId],
                 callback,
-                recoveryPolicy,
+                effectivePolicy,
                 cancellationToken).ConfigureAwait(false);
         }
         else

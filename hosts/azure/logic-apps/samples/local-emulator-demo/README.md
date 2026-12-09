@@ -145,7 +145,7 @@ queries:
         "engineId": "order-fulfillment-demo",
         "configPath": "drasi.yaml",
         "enablePersistentStorage": true,
-        "recoveryPolicy": "Strict",
+        "recoveryPolicy": "SkipGap",
         "enableLeaderElection": true
       },
       "serviceProvider": {

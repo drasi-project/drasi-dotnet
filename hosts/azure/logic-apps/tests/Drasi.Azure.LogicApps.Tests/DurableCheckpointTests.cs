@@ -177,6 +177,87 @@ public sealed class DurableCheckpointTests
         }
     }
 
+    [Fact]
+    public async Task DurableListenerWithSkipGapRecoversAcrossQueryEpochChange()
+    {
+        await using var scope = new TempTestScope();
+        var connOpts = scope.CreateEmbeddedOptions(
+            engineId: "durable-epoch-reset",
+            enablePersistentStorage: true) with
+        {
+            RecoveryPolicy = RecoveryPolicy.AutoReset,
+        };
+
+        var executor = new StubExecutor((_, _) => Task.FromResult(CreateFunctionResult(succeeded: true)));
+
+        // Epoch 1: start durable listener and persist initial checkpoint in state.redb
+        using (var listener1 = new DrasiTriggerListener(
+            executor,
+            new DrasiTriggerConfiguration
+            {
+                ConnectionOptions = connOpts,
+                OperationId = "onInlineQueryChanged",
+                WorkflowName = "EpochFlow",
+                QueryId = "epoch-q",
+                Query = "MATCH (n:Item) WHERE n.v > 0 RETURN n.id AS id",
+                Sources = ["items"],
+                RemoveQueryOnStop = true,
+            },
+            scope.BackendFactory,
+            NullLogger.Instance))
+        {
+            await listener1.StartAsync(CancellationToken.None);
+            await listener1.StopAsync(CancellationToken.None);
+        }
+
+        // Epoch 2: query definition changes (new config_hash) while state.redb retains Epoch 1 checkpoint
+        var delivered = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var executor2 = new StubExecutor((data, _) =>
+        {
+            var batch = (DrasiTriggerBatch)data.TriggerValue;
+            var id = batch.Items.FirstOrDefault()?["after"]?["id"]?.ToString();
+            if (id is not null)
+            {
+                delivered.TrySetResult(id);
+            }
+
+            return Task.FromResult(CreateFunctionResult(succeeded: true));
+        });
+
+        using var listener2 = new DrasiTriggerListener(
+            executor2,
+            new DrasiTriggerConfiguration
+            {
+                ConnectionOptions = connOpts,
+                OperationId = "onInlineQueryChanged",
+                WorkflowName = "EpochFlow",
+                QueryId = "epoch-q",
+                Query = "MATCH (n:Item) WHERE n.v > 10 RETURN n.id AS id, n.v AS val",
+                Sources = ["items"],
+            },
+            scope.BackendFactory,
+            NullLogger.Instance);
+
+        await listener2.StartAsync(CancellationToken.None);
+        try
+        {
+            await using var lease = await scope.BackendFactory.AcquireAsync(connOpts);
+            await lease.Backend.PushGraphChangeAsync("items", new SourceChange
+            {
+                Op = ChangeOp.Insert,
+                Id = "epoch2-item",
+                Labels = ["Item"],
+                Properties = new JsonObject { ["id"] = "epoch2-item", ["v"] = 42 },
+            });
+
+            Assert.Equal("epoch2-item", await delivered.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            await listener2.StopAsync(CancellationToken.None);
+        }
+    }
+
     private static FunctionResult CreateFunctionResult(bool succeeded, Exception? exception = null)
     {
         var ctor = typeof(FunctionResult).GetConstructor([typeof(bool)])

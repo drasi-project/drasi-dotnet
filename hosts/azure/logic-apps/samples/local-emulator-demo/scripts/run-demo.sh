@@ -6,6 +6,7 @@
 #   ./scripts/run-demo.sh          # Auto-selects local `func start` if `func` is installed, else `docker compose --profile app`
 #   ./scripts/run-demo.sh func     # Azurite + Postgres + MySQL in Docker + local `func start` (VS Code F5 friendly)
 #   ./scripts/run-demo.sh docker   # Full Docker Compose (Azurite + Postgres + MySQL + containerized Logic Apps Standard host)
+#   ./scripts/run-demo.sh reset    # Wipe Docker DB/Azurite volumes and local Drasi state/index (keeps downloaded plugins cached)
 
 set -euo pipefail
 
@@ -70,8 +71,19 @@ case "$mode" in
     docker compose -f "$demo_dir/docker-compose.yml" --profile app up --build
     ;;
 
+  reset)
+    echo "==> Stopping containers and removing Azurite, PostgreSQL, and MySQL volumes..."
+    docker compose -f "$demo_dir/docker-compose.yml" --profile app down -v
+    local_drasi_dir="${TMPDIR:-/tmp}/drasi/local-order-fulfillment-demo"
+    if [[ -d "$local_drasi_dir" ]]; then
+      echo "==> Clearing local Drasi state/index in $local_drasi_dir (keeping cached plugins)..."
+      rm -rf "$local_drasi_dir/state.redb" "$local_drasi_dir/index" "$local_drasi_dir/wal"
+    fi
+    echo "==> Demo state reset complete."
+    ;;
+
   *)
-    echo "Unknown mode '$mode' (expected: auto, func, or docker)" >&2
+    echo "Unknown mode '$mode' (expected: auto, func, docker, or reset)" >&2
     exit 1
     ;;
 esac

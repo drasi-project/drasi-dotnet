@@ -171,7 +171,6 @@ internal static class DrasiOperationsManifest
                     AllowedValues =
                     [
                         new ConstraintAllowedValue { Text = "Strict", Value = "Strict" },
-                        new ConstraintAllowedValue { Text = "AutoReset", Value = "AutoReset" },
                         new ConstraintAllowedValue { Text = "SkipGap", Value = "SkipGap" },
                     ],
                 },
