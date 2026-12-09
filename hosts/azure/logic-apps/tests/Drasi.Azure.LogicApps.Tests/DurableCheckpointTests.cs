@@ -258,6 +258,47 @@ public sealed class DurableCheckpointTests
         }
     }
 
+    [Fact]
+    public async Task EmbeddedBackendResetsUnrecoverableStateOnlyWhenRecoveryPolicyIsNonStrict()
+    {
+        await using var scope = new TempTestScope();
+        var appDir = Path.Combine(scope.RootDirectory, "self-heal-app");
+        Directory.CreateDirectory(appDir);
+        File.WriteAllText(
+            Path.Combine(appDir, "drasi.yaml"),
+            """
+            id: self-heal-test
+            sources:
+              - id: events
+            queries:
+              - id: q1
+                sources: [events]
+                query: MATCH (e:Event) RETURN e.id AS id
+            """);
+
+        // Under Strict policy, startup must fail closed without deleting corrupted state.redb
+        var strictOpts = scope.CreateEmbeddedOptions("self-heal-test", enablePersistentStorage: true) with
+        {
+            ConfigPath = Path.Combine(appDir, "drasi.yaml"),
+            RecoveryPolicy = RecoveryPolicy.Strict,
+        };
+        var paths = scope.PathResolver.ResolveStorePaths("self-heal-test", strictOpts.LocalStorageDirectory);
+        // Simulate corrupted/incompatible state.redb alongside a cached plugin artifact
+        File.WriteAllBytes(paths.StateStoreFilePath, [0xDE, 0xAD, 0xBE, 0xEF]);
+        var cachedPluginMarker = Path.Combine(paths.StagedPluginsDirectoryPath, "plugins.lock");
+        File.WriteAllText(cachedPluginMarker, "{}");
+
+        await Assert.ThrowsAnyAsync<DrasiException>(() => scope.BackendFactory.AcquireAsync(strictOpts, appDir));
+        Assert.Equal(4, new FileInfo(paths.StateStoreFilePath).Length);
+
+        // Under SkipGap policy, startup resets state.redb/index/wal, preserves plugins/, and boots cleanly
+        var skipGapOpts = strictOpts with { RecoveryPolicy = RecoveryPolicy.SkipGap };
+        await using var lease = await scope.BackendFactory.AcquireAsync(skipGapOpts, appDir);
+        var queries = await lease.Backend.ListQueriesAsync();
+        Assert.Contains(queries, q => q.Id == "q1");
+        Assert.True(File.Exists(cachedPluginMarker));
+    }
+
     private static FunctionResult CreateFunctionResult(bool succeeded, Exception? exception = null)
     {
         var ctor = typeof(FunctionResult).GetConstructor([typeof(bool)])

@@ -96,51 +96,51 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
                 _options.EnableLeaderElection,
                 cancellationToken).ConfigureAwait(false);
 
-            _leaseLostRegistration = _leaderLease.LeaseLostToken.Register(() =>
-            {
-                _ = Task.Run(HandleLeaseLostAsync);
-            });
-
-            var storePaths = _pathResolver.ResolveStorePaths(effectiveId, _options.LocalStorageDirectory);
-            var engineOptions = BuildEngineOptions(configObj, effectiveId, storePaths);
-            await EnsureRequiredPluginsPulledAsync(configObj, engineOptions, storePaths, cancellationToken)
-                .ConfigureAwait(false);
-
-            Engine engine;
-            if (configObj is not null)
-            {
-                configObj.Remove("plugins");
-                RewriteSmbStorePaths(configObj, storePaths);
-                engine = await Engine.FromConfigAsync(configObj, engineOptions, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            else
-            {
-                engine = await Engine.CreateAsync(effectiveId, engineOptions, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
             try
             {
-                if (!await engine.IsRunningAsync(cancellationToken).ConfigureAwait(false))
+                _leaseLostRegistration = _leaderLease.LeaseLostToken.Register(() =>
                 {
-                    await engine.StartAsync(cancellationToken).ConfigureAwait(false);
+                    _ = Task.Run(HandleLeaseLostAsync);
+                });
+
+                var storePaths = _pathResolver.ResolveStorePaths(effectiveId, _options.LocalStorageDirectory);
+                var engineOptions = BuildEngineOptions(configObj, effectiveId, storePaths);
+                var hadPersistedState = _durableCapable && HasPersistedState(storePaths);
+                await EnsureRequiredPluginsPulledAsync(configObj, engineOptions, storePaths, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (configObj is not null)
+                {
+                    configObj.Remove("plugins");
+                    RewriteSmbStorePaths(configObj, storePaths);
                 }
 
-                if (configObj?["queries"] is JsonArray queries)
+                Engine engine;
+                try
                 {
-                    foreach (var q in queries)
-                    {
-                        var qid = q?["id"]?.GetValue<string>();
-                        var autoStart = q?["autoStart"]?.GetValue<bool>()
-                            ?? q?["auto_start"]?.GetValue<bool>()
-                            ?? true;
-                        if (!string.IsNullOrWhiteSpace(qid) && autoStart)
-                        {
-                            await engine.WaitForQueryAsync(qid!, TimeSpan.FromSeconds(30), cancellationToken)
-                                .ConfigureAwait(false);
-                        }
-                    }
+                    engine = await CreateAndStartEngineAsync(
+                        configObj,
+                        effectiveId,
+                        engineOptions,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                catch (DrasiException ex) when (
+                    hadPersistedState &&
+                    _options.RecoveryPolicy != RecoveryPolicy.Strict &&
+                    !IsStoreLockContention(ex))
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "Persisted Drasi state in '{StorageDir}' could not resume against current sources under recoveryPolicy={Policy}; resetting local state/index/WAL and re-bootstrapping.",
+                        storePaths.EngineDirectory,
+                        _options.RecoveryPolicy);
+
+                    ResetPersistedStatePreservingPlugins(storePaths);
+                    engine = await CreateAndStartEngineAsync(
+                        configObj,
+                        effectiveId,
+                        engineOptions,
+                        cancellationToken).ConfigureAwait(false);
                 }
 
                 _engine = engine;
@@ -152,7 +152,8 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
             }
             catch
             {
-                await SafeShutdownAndDisposeEngineAsync(engine).ConfigureAwait(false);
+                await _leaseLostRegistration.DisposeAsync().ConfigureAwait(false);
+                _leaseLostRegistration = default;
                 if (_leaderLease is not null)
                 {
                     await _leaderLease.DisposeAsync().ConfigureAwait(false);
@@ -166,6 +167,79 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
         {
             _initGate.Release();
         }
+    }
+
+    private static async Task<Engine> CreateAndStartEngineAsync(
+        JsonObject? configObj,
+        string effectiveId,
+        EngineOptions engineOptions,
+        CancellationToken cancellationToken)
+    {
+        var engine = configObj is not null
+            ? await Engine.FromConfigAsync(configObj, engineOptions, cancellationToken).ConfigureAwait(false)
+            : await Engine.CreateAsync(effectiveId, engineOptions, cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            if (!await engine.IsRunningAsync(cancellationToken).ConfigureAwait(false))
+            {
+                await engine.StartAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            if (configObj?["queries"] is JsonArray queries)
+            {
+                foreach (var q in queries)
+                {
+                    var qid = q?["id"]?.GetValue<string>();
+                    var autoStart = q?["autoStart"]?.GetValue<bool>()
+                        ?? q?["auto_start"]?.GetValue<bool>()
+                        ?? true;
+                    if (!string.IsNullOrWhiteSpace(qid) && autoStart)
+                    {
+                        await engine.WaitForQueryAsync(qid!, TimeSpan.FromSeconds(30), cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                }
+            }
+
+            return engine;
+        }
+        catch
+        {
+            await SafeShutdownAndDisposeEngineAsync(engine).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private static bool HasPersistedState(DrasiLocalStorePaths storePaths) =>
+        File.Exists(storePaths.StateStoreFilePath)
+        || (Directory.Exists(storePaths.IndexStoreDirectoryPath)
+            && Directory.EnumerateFileSystemEntries(storePaths.IndexStoreDirectoryPath).Any());
+
+    private static bool IsStoreLockContention(DrasiException ex) =>
+        ex.Message.Contains("Cannot acquire lock", StringComparison.OrdinalIgnoreCase)
+        || ex.Message.Contains("Database already open", StringComparison.OrdinalIgnoreCase)
+        || ex.Message.Contains("Resource temporarily unavailable", StringComparison.OrdinalIgnoreCase);
+
+    private static void ResetPersistedStatePreservingPlugins(DrasiLocalStorePaths storePaths)
+    {
+        if (File.Exists(storePaths.StateStoreFilePath))
+        {
+            File.Delete(storePaths.StateStoreFilePath);
+        }
+
+        if (Directory.Exists(storePaths.IndexStoreDirectoryPath))
+        {
+            Directory.Delete(storePaths.IndexStoreDirectoryPath, recursive: true);
+        }
+
+        if (Directory.Exists(storePaths.WalDirectoryPath))
+        {
+            Directory.Delete(storePaths.WalDirectoryPath, recursive: true);
+        }
+
+        Directory.CreateDirectory(storePaths.IndexStoreDirectoryPath);
+        Directory.CreateDirectory(storePaths.WalDirectoryPath);
     }
 
     public async Task<IReadOnlyList<ComponentInfo>> ListSourcesAsync(CancellationToken cancellationToken = default)

@@ -289,9 +289,22 @@ pub async fn from_config(json: &str) -> FfiResult<EngineHandle> {
     }
     let create_json = serde_json::to_string(&create_opts).map_err(FfiError::engine)?;
     let handle = create(id, Some(&create_json)).await?;
+    if let Err(err) = populate_from_config(&handle, obj).await {
+        // Release redb/RocksDB/WAL file locks and stop background tasks before returning error.
+        let _ = shutdown(&handle).await;
+        return Err(err);
+    }
+
+    Ok(handle)
+}
+
+async fn populate_from_config(
+    handle: &EngineHandle,
+    obj: &serde_json::Map<String, Value>,
+) -> FfiResult<()> {
     // Match Python/Node: start after plugins are loaded, then add components
     // so auto-start sources/queries/reactions actually run.
-    start(&handle).await?;
+    start(handle).await?;
 
     if let Some(sources) = obj.get("sources").and_then(Value::as_array) {
         for source in sources {
@@ -313,7 +326,7 @@ pub async fn from_config(json: &str) -> FfiResult<EngineHandle> {
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             if kind == "csharp" {
-                add_source(&handle, source_id, auto_start).await?;
+                add_source(handle, source_id, auto_start).await?;
             } else {
                 let mut config = source.clone();
                 if let Some(map) = config.as_object_mut() {
@@ -330,7 +343,7 @@ pub async fn from_config(json: &str) -> FfiResult<EngineHandle> {
                     .transpose()
                     .map_err(FfiError::engine)?;
                 add_plugin_source(
-                    &handle,
+                    handle,
                     kind.to_string(),
                     source_id,
                     &config_json,
@@ -369,7 +382,7 @@ pub async fn from_config(json: &str) -> FfiResult<EngineHandle> {
                 map.remove("sources");
             }
             let options_json = serde_json::to_string(&options).map_err(FfiError::engine)?;
-            add_query(&handle, query_id, text, &sources_json, Some(&options_json)).await?;
+            add_query(handle, query_id, text, &sources_json, Some(&options_json)).await?;
         }
     }
 
@@ -409,7 +422,7 @@ pub async fn from_config(json: &str) -> FfiResult<EngineHandle> {
             }
             let config_json = serde_json::to_string(&config).map_err(FfiError::engine)?;
             add_plugin_reaction(
-                &handle,
+                handle,
                 kind.to_string(),
                 reaction_id,
                 &query_ids_json,
@@ -420,7 +433,7 @@ pub async fn from_config(json: &str) -> FfiResult<EngineHandle> {
         }
     }
 
-    Ok(handle)
+    Ok(())
 }
 
 pub async fn start(handle: &EngineHandle) -> FfiResult<()> {
