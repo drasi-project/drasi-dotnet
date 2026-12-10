@@ -368,7 +368,8 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
                 .ConfigureAwait(false);
         }
 
-        if (durable && _durableCapable)
+        var isDurableReaction = durable && _durableCapable;
+        if (isDurableReaction)
         {
             // CsharpReaction streams live diffs (needs_snapshot_on_fresh_start=false), which
             // drasi-lib pairs with Strict or AutoSkipGap (SkipGap) on epoch/gap recovery.
@@ -392,7 +393,7 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
                 cancellationToken).ConfigureAwait(false);
         }
 
-        return new ReactionSubscription(engine, subscriptionId, _logger);
+        return new ReactionSubscription(engine, subscriptionId, cleanup: !isDurableReaction, _logger);
     }
 
     public async ValueTask DisposeAsync()
@@ -715,7 +716,11 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
         }
     }
 
-    private sealed class ReactionSubscription(Engine engine, string reactionId, ILogger logger) : IAsyncDisposable
+    private sealed class ReactionSubscription(
+        Engine engine,
+        string reactionId,
+        bool cleanup,
+        ILogger logger) : IAsyncDisposable
     {
         private int _closed;
 
@@ -728,7 +733,7 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
 
             try
             {
-                await engine.RemoveReactionAsync(reactionId, cleanup: false, CancellationToken.None)
+                await engine.RemoveReactionAsync(reactionId, cleanup: cleanup, CancellationToken.None)
                     .ConfigureAwait(false);
             }
             catch (ObjectDisposedException)

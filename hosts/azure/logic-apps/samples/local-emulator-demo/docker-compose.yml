@@ -64,6 +64,28 @@ services:
       timeout: 5s
       retries: 30
 
+  warehouse-api:
+    build:
+      context: ./services/warehouse-api
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: "postgres"
+      POSTGRES_PORT: "5432"
+      MYSQL_HOST: "mysql"
+      MYSQL_PORT: "3306"
+    ports:
+      - "${WAREHOUSE_API_PORT:-8085}:8085"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8085 && printf \"GET /healthz HTTP/1.0\\r\\n\\r\\n\" >&3 && grep -q 200 <&3'"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
   logicapp:
     profiles: ["app"]
     platform: linux/amd64
@@ -78,6 +100,8 @@ services:
       postgres:
         condition: service_healthy
       mysql:
+        condition: service_healthy
+      warehouse-api:
         condition: service_healthy
     ports:
       - "${LOGICAPP_PORT:-7071}:80"
@@ -95,6 +119,7 @@ services:
       POSTGRES_PORT: "5432"
       MYSQL_HOST: "mysql"
       MYSQL_PORT: "3306"
+      WAREHOUSE_API_URL: "http://warehouse-api:8085"
       WEBSITE_SITE_NAME: "drasi-emulator-demo"
       WEBSITE_HOSTNAME: "localhost:${LOGICAPP_PORT:-7071}"
       WORKFLOWS_SUBSCRIPTION_ID: "00000000-0000-0000-0000-000000000000"

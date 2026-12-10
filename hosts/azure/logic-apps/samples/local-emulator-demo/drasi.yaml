@@ -80,7 +80,36 @@ sources:
           keyColumns: [sku]
 
 queries:
-  - id: orders-ready-to-ship
+  - id: orders-created
+    language: cypher
+    sources:
+      - orders-db
+    query: |
+      MATCH (o:orders)
+      RETURN
+        o.id AS orderId,
+        o.customer_name AS customerName,
+        o.sku AS sku,
+        o.quantity AS quantity,
+        o.outstanding_balance AS outstandingBalance,
+        o.status AS status
+
+  - id: orders-submitted
+    language: cypher
+    sources:
+      - orders-db
+    query: |
+      MATCH (o:orders)
+      WHERE o.status = 'submitted'
+      RETURN
+        o.id AS orderId,
+        o.customer_name AS customerName,
+        o.sku AS sku,
+        o.quantity AS quantity,
+        o.outstanding_balance AS outstandingBalance,
+        o.status AS status
+
+  - id: orders-ready-to-pick
     language: cypher
     sources:
       - orders-db
@@ -94,11 +123,43 @@ queries:
             property: sku
     query: |
       MATCH (o:orders)-[:FULFILLED_FROM]->(i:inventory)
-      WHERE o.status = 'paid' AND i.on_hand >= o.quantity
+      WHERE o.status = 'submitted'
+        AND o.outstanding_balance <= 0
+        AND (i.on_hand - i.reserved) >= o.quantity
       RETURN
         o.id AS orderId,
         o.customer_name AS customerName,
         o.sku AS sku,
         o.quantity AS quantity,
         i.warehouse AS warehouse,
-        i.on_hand AS availableStock
+        i.on_hand AS onHand,
+        i.reserved AS reserved,
+        (i.on_hand - i.reserved) AS availableStock
+
+  - id: orders-shipped
+    language: cypher
+    sources:
+      - orders-db
+    query: |
+      MATCH (o:orders)
+      WHERE o.status = 'shipped'
+      RETURN
+        o.id AS orderId,
+        o.customer_name AS customerName,
+        o.sku AS sku,
+        o.quantity AS quantity,
+        o.status AS status
+
+  - id: orders-delivered
+    language: cypher
+    sources:
+      - orders-db
+    query: |
+      MATCH (o:orders)
+      WHERE o.status = 'delivered'
+      RETURN
+        o.id AS orderId,
+        o.customer_name AS customerName,
+        o.sku AS sku,
+        o.quantity AS quantity,
+        o.status AS status

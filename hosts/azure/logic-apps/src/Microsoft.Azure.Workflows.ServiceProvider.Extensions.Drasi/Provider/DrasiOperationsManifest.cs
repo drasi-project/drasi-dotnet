@@ -60,6 +60,7 @@ internal static class DrasiOperationsManifest
             BuildOnQueryResultChangedTrigger(api, expandManifest),
             BuildOnInlineQueryChangedTrigger(api, expandManifest),
             BuildGetQueryResultsAction(api, expandManifest),
+            BuildWaitForQueryMatchAction(api, expandManifest),
             BuildPushGraphChangeAction(api, expandManifest),
             BuildEnsureQueryAction(api, expandManifest),
             BuildRemoveQueryAction(api, expandManifest),
@@ -464,6 +465,94 @@ internal static class DrasiOperationsManifest
         return op;
     }
 
+    private static ServiceOperation BuildWaitForQueryMatchAction(ServiceOperationApi api, bool expandManifest)
+    {
+        var op = CreateActionSkeleton(
+            api,
+            Operations.WaitForQueryMatch,
+            "Wait for continuous query match",
+            "Waits until a Drasi continuous query contains or emits a matching result row, then returns that row.");
+
+        if (expandManifest)
+        {
+            var bodySchema = QueryDynamicSchemaBuilder.BuildRowSchema(null, title: "Matched Row");
+            bodySchema.DynamicProperties = CreateDynamicProperties(
+                Operations.GetResultsDynamicSchema,
+                new OrdinalDictionary<SwaggerCustomDynamicParameter>
+                {
+                    ["queryId"] = new SwaggerCustomDynamicParameter
+                    {
+                        ParameterReference = "queryId",
+                        Required = true,
+                    },
+                });
+
+            op.Properties.Manifest = CreateActionManifest(
+                api,
+                inputs: new SwaggerSchema
+                {
+                    Type = SwaggerSchemaType.Object,
+                    Required = ["queryId"],
+                    Properties = new OrdinalDictionary<SwaggerSchema>
+                    {
+                        ["queryId"] = new SwaggerSchema
+                        {
+                            Type = SwaggerSchemaType.String,
+                            Title = "Query ID",
+                            Description = "Identifier of the continuous query to watch.",
+                            DynamicList = CreateDynamicList(Operations.ListQueriesDynamic),
+                        },
+                        ["matchField"] = new SwaggerSchema
+                        {
+                            Type = SwaggerSchemaType.String,
+                            Title = "Match Field",
+                            Description = "Optional projected field name to correlate (when omitted, matches any row).",
+                        },
+                        ["matchValue"] = new SwaggerSchema
+                        {
+                            Type = SwaggerSchemaType.String,
+                            Title = "Match Value",
+                            Description = "Expected value for Match Field (matches string, numeric, or boolean equivalents).",
+                        },
+                        ["changeTypes"] = new SwaggerSchema
+                        {
+                            Type = SwaggerSchemaType.Array,
+                            Title = "Change Types",
+                            Description = "Diff types that satisfy the wait when streaming live changes (defaults to ADD and UPDATE).",
+                            Items = new SwaggerSchema
+                            {
+                                Type = SwaggerSchemaType.String,
+                                Enum =
+                                [
+                                    JToken.FromObject("ADD"),
+                                    JToken.FromObject("UPDATE"),
+                                    JToken.FromObject("DELETE"),
+                                    JToken.FromObject("AGGREGATION"),
+                                ],
+                            },
+                        },
+                        ["checkExistingResults"] = new SwaggerSchema
+                        {
+                            Type = SwaggerSchemaType.Boolean,
+                            Title = "Check Existing Results",
+                            Description = "Resolve immediately if a matching row is already present in the query's current result set.",
+                            Default = JToken.FromObject(true),
+                        },
+                        ["timeoutSeconds"] = new SwaggerSchema
+                        {
+                            Type = SwaggerSchemaType.Integer,
+                            Title = "Wait Window (Seconds)",
+                            Description = "Maximum seconds per wait attempt before returning 408 RequestTimeout for Logic Apps retry.",
+                            Default = JToken.FromObject(240),
+                        },
+                    },
+                },
+                bodySchema: bodySchema);
+        }
+
+        return op;
+    }
+
     private static ServiceOperation BuildPushGraphChangeAction(ServiceOperationApi api, bool expandManifest)
     {
         var op = CreateActionSkeleton(
@@ -800,6 +889,9 @@ internal static class DrasiOperationsManifest
     {
         SecureData = new OperationManifestSettingWithOptions<SecureDataOptions>(),
         TrackedProperties = new OperationManifestSetting { Scopes = [scope] },
+        RetryPolicy = scope == OperationScope.Action
+            ? new OperationManifestSetting { Scopes = [scope] }
+            : null,
     };
 
     private static SwaggerSchema CreateLanguageSchema() => new()

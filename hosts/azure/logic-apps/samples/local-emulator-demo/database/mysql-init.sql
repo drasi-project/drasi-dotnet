@@ -19,12 +19,14 @@ DROP TABLE IF EXISTS inventory;
 CREATE TABLE inventory (
     sku           VARCHAR(64)  NOT NULL PRIMARY KEY,
     warehouse     VARCHAR(64)  NOT NULL,
-    on_hand       INT          NOT NULL DEFAULT 0
+    on_hand       INT          NOT NULL DEFAULT 0,
+    reserved      INT          NOT NULL DEFAULT 0
 );
 
-INSERT INTO inventory (sku, warehouse, on_hand) VALUES
-    ('SKU-100', 'west-us-1', 10),
-    ('SKU-200', 'east-us-2', 1);
+INSERT INTO inventory (sku, warehouse, on_hand, reserved) VALUES
+    ('SKU-100', 'west-us-1', 10, 0),
+    ('SKU-200', 'east-us-2', 1, 0);
 
+GRANT SELECT, INSERT, UPDATE, DELETE ON Warehouse.* TO 'drasi_user'@'%';
 GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'drasi_user'@'%';
 FLUSH PRIVILEGES;

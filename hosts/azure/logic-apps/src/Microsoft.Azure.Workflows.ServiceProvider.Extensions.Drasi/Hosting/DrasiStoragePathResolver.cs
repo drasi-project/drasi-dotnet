@@ -196,6 +196,12 @@ public sealed class DrasiStoragePathResolver
 
     private static string GetDefaultLocalTempRoot()
     {
+        var envRoot = Environment.GetEnvironmentVariable("DRASI_LOCAL_STORAGE_ROOT");
+        if (!string.IsNullOrWhiteSpace(envRoot) && !LooksLikeAzureFilesMount(envRoot))
+        {
+            return envRoot;
+        }
+
         if (OperatingSystem.IsWindows())
         {
             var localAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");

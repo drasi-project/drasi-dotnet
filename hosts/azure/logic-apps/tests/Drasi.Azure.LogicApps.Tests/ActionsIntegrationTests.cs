@@ -126,6 +126,120 @@ public sealed class ActionsIntegrationTests
     }
 
     [Fact]
+    public async Task WaitForQueryMatchResolvesOnLiveMutationExistingRowAndTimesOutWith408()
+    {
+        await using var scope = new TempTestScope();
+        var provider = new DrasiServiceOperationsProvider(scope.BackendFactory, scope.PathResolver);
+        var conn = new InsensitiveDictionary<JToken>
+        {
+            ["engineId"] = "wait-e2e",
+            ["enablePersistentStorage"] = false,
+            ["enableLeaderElection"] = false,
+        };
+
+        await provider.InvokeOperation(
+            DrasiBrandConstants.Operations.EnsureQuery,
+            conn,
+            TempTestScope.CreateRequest(new InsensitiveDictionary<JToken>
+            {
+                ["queryId"] = "stage-ready",
+                ["language"] = "Cypher",
+                ["query"] = "MATCH (t:Ticket) WHERE t.stage = 'approved' RETURN t.num AS ticketNum, t.owner AS owner",
+                ["sources"] = new JArray("ticket-src"),
+            }));
+
+        // 1. Timeout returns retryable 408 RequestTimeout when no match arrives in window
+        var timeoutResp = await provider.InvokeOperation(
+            DrasiBrandConstants.Operations.WaitForQueryMatch,
+            conn,
+            TempTestScope.CreateRequest(new InsensitiveDictionary<JToken>
+            {
+                ["queryId"] = "stage-ready",
+                ["matchField"] = "ticketNum",
+                ["matchValue"] = "42",
+                ["timeoutSeconds"] = 1,
+            }));
+        Assert.Equal(HttpStatusCode.RequestTimeout, timeoutResp.HttpStatus);
+
+        // 2. Start waiting for ticketNum == "42" while pushing non-matching & matching mutations
+        var waitTask = provider.InvokeOperation(
+            DrasiBrandConstants.Operations.WaitForQueryMatch,
+            conn,
+            TempTestScope.CreateRequest(new InsensitiveDictionary<JToken>
+            {
+                ["queryId"] = "stage-ready",
+                ["matchField"] = "ticketNum",
+                ["matchValue"] = "42", // string matches integer 42 in projected result
+                ["timeoutSeconds"] = 10,
+            }));
+
+        await Task.Delay(100);
+
+        // Push another ticket first (ticketNum = 99) -> should NOT resolve waitTask for 42
+        await provider.InvokeOperation(
+            DrasiBrandConstants.Operations.PushGraphChange,
+            conn,
+            TempTestScope.CreateRequest(new InsensitiveDictionary<JToken>
+            {
+                ["sourceId"] = "ticket-src",
+                ["operation"] = "Insert",
+                ["elementType"] = "Node",
+                ["id"] = "t-99",
+                ["labels"] = new JArray("Ticket"),
+                ["properties"] = new JObject { ["num"] = 99, ["stage"] = "approved", ["owner"] = "Bob" },
+            }));
+
+        await Task.Delay(100);
+        Assert.False(waitTask.IsCompleted);
+
+        // Now push ticket 42 in 'draft', then update to 'approved'
+        await provider.InvokeOperation(
+            DrasiBrandConstants.Operations.PushGraphChange,
+            conn,
+            TempTestScope.CreateRequest(new InsensitiveDictionary<JToken>
+            {
+                ["sourceId"] = "ticket-src",
+                ["operation"] = "Insert",
+                ["elementType"] = "Node",
+                ["id"] = "t-42",
+                ["labels"] = new JArray("Ticket"),
+                ["properties"] = new JObject { ["num"] = 42, ["stage"] = "draft", ["owner"] = "Ada" },
+            }));
+
+        await provider.InvokeOperation(
+            DrasiBrandConstants.Operations.PushGraphChange,
+            conn,
+            TempTestScope.CreateRequest(new InsensitiveDictionary<JToken>
+            {
+                ["sourceId"] = "ticket-src",
+                ["operation"] = "Update",
+                ["elementType"] = "Node",
+                ["id"] = "t-42",
+                ["labels"] = new JArray("Ticket"),
+                ["properties"] = new JObject { ["num"] = 42, ["stage"] = "approved", ["owner"] = "Ada" },
+            }));
+
+        var matchedResp = await waitTask;
+        Assert.Equal(HttpStatusCode.OK, matchedResp.HttpStatus);
+        Assert.Equal(42, matchedResp.Body["ticketNum"]?.Value<int>());
+        Assert.Equal("Ada", matchedResp.Body["owner"]?.ToString());
+
+        // 3. Subsequent WaitForQueryMatch with checkExistingResults=true resolves immediately
+        var immediateResp = await provider.InvokeOperation(
+            DrasiBrandConstants.Operations.WaitForQueryMatch,
+            conn,
+            TempTestScope.CreateRequest(new InsensitiveDictionary<JToken>
+            {
+                ["queryId"] = "stage-ready",
+                ["matchField"] = "ticketNum",
+                ["matchValue"] = 99,
+                ["timeoutSeconds"] = 2,
+            }));
+        Assert.Equal(HttpStatusCode.OK, immediateResp.HttpStatus);
+        Assert.Equal("Bob", immediateResp.Body["owner"]?.ToString());
+    }
+
+    [Fact]
     public async Task RemoteModeStubThrowsClearNotSupportedException()
     {
         await using var scope = new TempTestScope();

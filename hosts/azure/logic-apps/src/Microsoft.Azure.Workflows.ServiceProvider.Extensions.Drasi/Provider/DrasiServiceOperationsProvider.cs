@@ -146,6 +146,12 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
                     serviceOperationRequest.WorkflowAppLocation,
                     ct).ConfigureAwait(false),
 
+                Operations.WaitForQueryMatch => await HandleWaitForQueryMatchAsync(
+                    connectionOptions,
+                    parameters,
+                    serviceOperationRequest.WorkflowAppLocation,
+                    ct).ConfigureAwait(false),
+
                 Operations.PushGraphChange => await HandlePushGraphChangeAsync(
                     connectionOptions,
                     parameters,
@@ -227,6 +233,217 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
             ["results"] = JsonNodeJTokenBridge.ToJArray(rows),
         };
         return new ServiceOperationResponse(body, HttpStatusCode.OK);
+    }
+
+    private async Task<ServiceOperationResponse> HandleWaitForQueryMatchAsync(
+        DrasiConnectionOptions connectionOptions,
+        InsensitiveDictionary<JToken> parameters,
+        string? workflowAppLocation,
+        CancellationToken ct)
+    {
+        var queryId = RequireNonEmptyString(Operations.WaitForQueryMatch, parameters, "queryId");
+        var matchField = ReadOptionalString(parameters, "matchField");
+        parameters.TryGetValue("matchValue", out var matchValueToken);
+        var checkExisting = ReadOptionalBool(parameters, "checkExistingResults", defaultValue: true);
+        var timeoutSeconds = Math.Clamp(ReadOptionalInt(parameters, "timeoutSeconds", defaultValue: 240), 1, 3600);
+        var allowedChangeTypes = ParseWaitChangeTypes(ReadStringArray(parameters, "changeTypes"));
+
+        await using var lease = await _backendFactory.AcquireAsync(connectionOptions, workflowAppLocation, ct)
+            .ConfigureAwait(false);
+
+        if (checkExisting)
+        {
+            var existing = await TryFindMatchingRowAsync(lease.Backend, queryId, matchField, matchValueToken, ct)
+                .ConfigureAwait(false);
+            if (existing is not null)
+            {
+                return new ServiceOperationResponse(existing, HttpStatusCode.OK);
+            }
+        }
+
+        var matchTcs = new TaskCompletionSource<JObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ephemeralReactionId = $"__wait_{Guid.NewGuid():N}";
+        await using var subscription = await lease.Backend.SubscribeQueryAsync(
+            subscriptionId: ephemeralReactionId,
+            queryId: queryId,
+            callback: evt =>
+            {
+                foreach (var diff in evt.Results)
+                {
+                    if (!allowedChangeTypes.Contains(diff.Type))
+                    {
+                        continue;
+                    }
+
+                    var rowNode = diff.Type switch
+                    {
+                        DiffType.Update => diff.After ?? diff.Data,
+                        DiffType.Delete => diff.Before ?? diff.Data,
+                        _ => diff.Data ?? diff.After,
+                    };
+                    if (rowNode is JsonObject rowObj && RowMatches(rowObj, matchField, matchValueToken))
+                    {
+                        var matched = (JObject)JsonNodeJTokenBridge.ToJToken(rowObj)!;
+                        matchTcs.TrySetResult(matched);
+                        break;
+                    }
+                }
+
+                return Task.CompletedTask;
+            },
+            durable: false,
+            recoveryPolicy: RecoveryPolicy.SkipGap,
+            cancellationToken: ct).ConfigureAwait(false);
+
+        // Re-check materialized results after subscribing so no transition between the
+        // initial snapshot check and reaction registration can be missed.
+        if (checkExisting)
+        {
+            var existingAfterSubscribe = await TryFindMatchingRowAsync(
+                    lease.Backend,
+                    queryId,
+                    matchField,
+                    matchValueToken,
+                    ct)
+                .ConfigureAwait(false);
+            if (existingAfterSubscribe is not null)
+            {
+                return new ServiceOperationResponse(existingAfterSubscribe, HttpStatusCode.OK);
+            }
+        }
+
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
+        using var cancelReg = linkedCts.Token.Register(() =>
+        {
+            if (ct.IsCancellationRequested)
+            {
+                matchTcs.TrySetCanceled(ct);
+            }
+            else
+            {
+                matchTcs.TrySetException(new TimeoutException());
+            }
+        });
+
+        try
+        {
+            var matchedRow = await matchTcs.Task.ConfigureAwait(false);
+            return new ServiceOperationResponse(matchedRow, HttpStatusCode.OK);
+        }
+        catch (TimeoutException)
+        {
+            return new ServiceOperationResponse(
+                new JObject
+                {
+                    ["queryId"] = queryId,
+                    ["status"] = "WaitingForMatch",
+                },
+                HttpStatusCode.RequestTimeout,
+                TimeSpan.FromSeconds(1),
+                diagnosticId: null);
+        }
+    }
+
+    private static async Task<JObject?> TryFindMatchingRowAsync(
+        IDrasiBackend backend,
+        string queryId,
+        string? matchField,
+        JToken? matchValueToken,
+        CancellationToken ct)
+    {
+        var rows = await backend.GetQueryResultsAsync(queryId, ct).ConfigureAwait(false);
+        foreach (var row in rows)
+        {
+            if (RowMatches(row, matchField, matchValueToken))
+            {
+                return (JObject)JsonNodeJTokenBridge.ToJToken(row)!;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool RowMatches(JsonObject row, string? matchField, JToken? expectedToken)
+    {
+        if (string.IsNullOrWhiteSpace(matchField))
+        {
+            return true;
+        }
+
+        JsonNode? candidate = null;
+        if (!row.TryGetPropertyValue(matchField, out candidate))
+        {
+            foreach (var kv in row)
+            {
+                if (string.Equals(kv.Key, matchField, StringComparison.OrdinalIgnoreCase))
+                {
+                    candidate = kv.Value;
+                    break;
+                }
+            }
+        }
+
+        var candidateToken = JsonNodeJTokenBridge.ToJToken(candidate);
+        if (expectedToken is null || expectedToken.Type == JTokenType.Undefined || expectedToken.Type == JTokenType.Null)
+        {
+            return candidateToken is null || candidateToken.Type == JTokenType.Null;
+        }
+
+        if (candidateToken is null || candidateToken.Type == JTokenType.Null)
+        {
+            return false;
+        }
+
+        if (JToken.DeepEquals(candidateToken, expectedToken))
+        {
+            return true;
+        }
+
+        var left = Convert.ToString(candidateToken, System.Globalization.CultureInfo.InvariantCulture);
+        var right = Convert.ToString(expectedToken, System.Globalization.CultureInfo.InvariantCulture);
+        if (string.Equals(left, right, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (decimal.TryParse(left, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var dLeft)
+            && decimal.TryParse(right, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var dRight))
+        {
+            return dLeft == dRight;
+        }
+
+        return false;
+    }
+
+    private static HashSet<DiffType> ParseWaitChangeTypes(IReadOnlyList<string> raw)
+    {
+        if (raw.Count == 0)
+        {
+            return [DiffType.Add, DiffType.Update];
+        }
+
+        var set = new HashSet<DiffType>();
+        foreach (var item in raw)
+        {
+            switch (item.Trim().ToUpperInvariant())
+            {
+                case "ADD" or "INSERT":
+                    set.Add(DiffType.Add);
+                    break;
+                case "UPDATE" or "MODIFY":
+                    set.Add(DiffType.Update);
+                    break;
+                case "DELETE" or "REMOVE":
+                    set.Add(DiffType.Delete);
+                    break;
+                case "AGGREGATION":
+                    set.Add(DiffType.Aggregation);
+                    break;
+            }
+        }
+
+        return set.Count > 0 ? set : [DiffType.Add, DiffType.Update];
     }
 
     private async Task<ServiceOperationResponse> HandlePushGraphChangeAsync(
@@ -613,6 +830,28 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
         }
 
         return bool.TryParse(token.ToString(), out var parsed) ? parsed : defaultValue;
+    }
+
+    private static int ReadOptionalInt(
+        InsensitiveDictionary<JToken> parameters,
+        string parameterName,
+        int defaultValue)
+    {
+        if (!parameters.TryGetValue(parameterName, out var token)
+            || token is null
+            || token.Type == JTokenType.Null)
+        {
+            return defaultValue;
+        }
+
+        if (token.Type == JTokenType.Integer)
+        {
+            return token.Value<int>();
+        }
+
+        return int.TryParse(token.ToString(), System.Globalization.CultureInfo.InvariantCulture, out var parsed)
+            ? parsed
+            : defaultValue;
     }
 
     private static IReadOnlyList<string> ReadStringArray(InsensitiveDictionary<JToken> parameters, string parameterName)

@@ -8,6 +8,13 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Remove="services\**" />
+    <Content Remove="services\**" />
+    <EmbeddedResource Remove="services\**" />
+    <None Remove="services\**" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi\Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.csproj" />
   </ItemGroup>
 

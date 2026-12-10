@@ -29,11 +29,12 @@ GRANT ALL PRIVILEGES ON DATABASE "Commerce" TO drasi_user;
 DROP TABLE IF EXISTS orders CASCADE;
 
 CREATE TABLE orders (
-    id            SERIAL PRIMARY KEY,
-    customer_name VARCHAR(255) NOT NULL,
-    sku           VARCHAR(64)  NOT NULL,
-    quantity      INTEGER      NOT NULL,
-    status        VARCHAR(50)  NOT NULL DEFAULT 'pending_payment'
+    id                  SERIAL PRIMARY KEY,
+    customer_name       VARCHAR(255)     NOT NULL,
+    sku                 VARCHAR(64)      NOT NULL,
+    quantity            INTEGER          NOT NULL,
+    outstanding_balance DOUBLE PRECISION NOT NULL DEFAULT 0,
+    status              VARCHAR(50)      NOT NULL DEFAULT 'created'
 );
 
 ALTER TABLE orders REPLICA IDENTITY FULL;
@@ -53,11 +54,5 @@ BEGIN
 END
 $$;
 
--- Seed two orders:
--- Order 1001: pending_payment for SKU-100 (warehouse has stock, waiting on payment)
--- Order 1002: paid for SKU-200 (paid, but warehouse only has 1 in stock < 3 needed)
-INSERT INTO orders (id, customer_name, sku, quantity, status) VALUES
-    (1001, 'Ada Lovelace', 'SKU-100', 2, 'pending_payment'),
-    (1002, 'Alan Turing',  'SKU-200', 3, 'paid');
-
-SELECT setval(pg_get_serial_sequence('orders', 'id'), 1002, true);
+-- Start order IDs at 1001; inserting a new order starts a FulfillOrder workflow run.
+SELECT setval(pg_get_serial_sequence('orders', 'id'), 1000, true);

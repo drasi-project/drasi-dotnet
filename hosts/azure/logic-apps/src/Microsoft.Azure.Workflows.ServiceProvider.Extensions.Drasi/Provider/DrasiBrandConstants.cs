@@ -43,6 +43,7 @@ public static class DrasiBrandConstants
         public const string OnInlineQueryChanged = "onInlineQueryChanged";
 
         public const string GetQueryResults = "getQueryResults";
+        public const string WaitForQueryMatch = "waitForQueryMatch";
         public const string PushGraphChange = "pushGraphChange";
         public const string EnsureQuery = "ensureQuery";
         public const string RemoveQuery = "removeQuery";

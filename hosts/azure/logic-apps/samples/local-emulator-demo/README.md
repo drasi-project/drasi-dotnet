@@ -1,44 +1,29 @@
-# Drasi + Azure Logic Apps Standard: PostgreSQL + MySQL Order Fulfillment Demo
+# Drasi + Azure Logic Apps Standard: Multi-Stage Order Fulfillment Demo
 
-Run a stateful **Azure Logic Apps Standard** order-fulfillment workflow driven by a live **Drasi** continuous Cypher join across **PostgreSQL** (`orders`) and **MySQL** (`inventory`), persisted locally in **Azurite**—no Azure subscription required.
+Run a long-running stateful **Azure Logic Apps Standard** order-fulfillment workflow where every lifecycle state transition—**Created → Submitted → Picked → Shipped → Delivered**—is driven by a live **Drasi** continuous Cypher query across **PostgreSQL** (`orders`) and **MySQL** (`inventory`), persisted locally in **Azurite**.
 
-## Scenario
+## Lifecycle & Continuous Queries
 
-Two operational databases stream changes into an embedded Drasi engine hosted inside Logic Apps Standard:
+1. **`When_Order_Created`** (`onQueryResultChanged` → `orders-created`): Inserting a new row into PostgreSQL `Commerce.orders` starts a new `FulfillOrder` workflow instance.
+2. **`Wait_For_Submitted`** (`waitForQueryMatch` → `orders-submitted`): Waits until `o.status = 'submitted'`.
+3. **`Wait_Until_Ready_To_Pick`** (`waitForQueryMatch` → `orders-ready-to-pick`): Joins PostgreSQL `orders` with MySQL `inventory` on `sku` (`FULFILLED_FROM`) and waits until:
+   - `o.status = 'submitted'`
+   - `o.outstanding_balance <= 0` (zero outstanding balance on the order)
+   - `(i.on_hand - i.reserved) >= o.quantity` (sufficient unreserved stock in the warehouse)
+4. **`Pick_And_Reserve_Inventory`** (`HTTP POST /reserve`): Atomically increments `inventory.reserved` in MySQL `Warehouse.inventory` and updates `orders.status = 'picked'` in PostgreSQL.
+5. **`Wait_For_Shipped`** (`waitForQueryMatch` → `orders-shipped`): Waits until `o.status = 'shipped'`.
+6. **`Wait_For_Delivered`** (`waitForQueryMatch` → `orders-delivered`): Waits until `o.status = 'delivered'`, then completes the workflow (`Complete_Order_Fulfillment`).
 
-- **PostgreSQL (`Commerce.orders`)**: Customer orders (`id`, `customer_name`, `sku`, `quantity`, `status`).
-- **MySQL (`Warehouse.inventory`)**: Warehouse stock levels (`sku`, `warehouse`, `on_hand`).
+### Seeded Warehouse Stock (`MySQL`)
 
-Drasi joins `orders` and `inventory` on `sku` via a synthetic `FULFILLED_FROM` relationship and continuously watches for **paid orders that have enough stock on hand**:
-
-```cypher
-MATCH (o:orders)-[:FULFILLED_FROM]->(i:inventory)
-WHERE o.status = 'paid' AND i.on_hand >= o.quantity
-RETURN
-  o.id AS orderId,
-  o.customer_name AS customerName,
-  o.sku AS sku,
-  o.quantity AS quantity,
-  i.warehouse AS warehouse,
-  i.on_hand AS availableStock
-```
-
-Whenever an order becomes fulfillable—**either** because payment clears in PostgreSQL **or** because inventory is restocked in MySQL—the built-in Drasi `onQueryResultChanged` trigger fires the **`FulfillOrder`** Logic Apps workflow.
-
-### Seeded Starting Data
-
-Neither seeded order matches at startup, so you can trigger fulfillment from either database:
-
-| Order (`PostgreSQL`) | SKU | Needed | Order Status | Warehouse Stock (`MySQL`) | Ready to Ship? |
-|---|---|---|---|---|---|
-| `1001` (Ada Lovelace) | `SKU-100` | `2` | `pending_payment` | `10` (`west-us-1`) | Waiting on payment in PostgreSQL |
-| `1002` (Alan Turing) | `SKU-200` | `3` | `paid` | `1` (`east-us-2`) | Waiting on restock in MySQL |
+| SKU | Warehouse | `on_hand` | `reserved` | Available (`on_hand - reserved`) |
+|---|---|---|---|---|
+| `SKU-100` | `west-us-1` | `10` | `0` | `10` |
+| `SKU-200` | `east-us-2` | `1` | `0` | `1` (use to test waiting on restock) |
 
 ---
 
-## Continuous Query, Sources & Connection Setup
-
-### `drasi.yaml`
+## Continuous Queries & Sources (`drasi.yaml`)
 
 ```yaml
 id: order-fulfillment-demo
@@ -58,8 +43,7 @@ sources:
     user: drasi_user
     password: drasi_password
     sslMode: prefer
-    tables:
-      - orders
+    tables: [orders]
     slotName: drasi_fulfillment_slot
     publicationName: drasi_orders_pub
     tableKeys:
@@ -73,8 +57,7 @@ sources:
       user: drasi_user
       password: drasi_password
       sslMode: prefer
-      tables:
-        - orders
+      tables: [orders]
       slotName: drasi_fulfillment_slot
       publicationName: drasi_orders_pub
       tableKeys:
@@ -89,8 +72,7 @@ sources:
     user: drasi_user
     password: drasi_password
     sslMode: disabled
-    tables:
-      - inventory
+    tables: [inventory]
     tableKeys:
       - table: inventory
         keyColumns: [sku]
@@ -102,18 +84,31 @@ sources:
       user: drasi_user
       password: drasi_password
       sslMode: disabled
-      tables:
-        - inventory
+      tables: [inventory]
       tableKeys:
         - table: inventory
           keyColumns: [sku]
 
 queries:
-  - id: orders-ready-to-ship
+  - id: orders-created
     language: cypher
-    sources:
-      - orders-db
-      - warehouse-db
+    sources: [orders-db]
+    query: |
+      MATCH (o:orders)
+      RETURN o.id AS orderId, o.customer_name AS customerName, o.sku AS sku,
+             o.quantity AS quantity, o.outstanding_balance AS outstandingBalance, o.status AS status
+
+  - id: orders-submitted
+    language: cypher
+    sources: [orders-db]
+    query: |
+      MATCH (o:orders) WHERE o.status = 'submitted'
+      RETURN o.id AS orderId, o.customer_name AS customerName, o.sku AS sku,
+             o.quantity AS quantity, o.outstanding_balance AS outstandingBalance, o.status AS status
+
+  - id: orders-ready-to-pick
+    language: cypher
+    sources: [orders-db, warehouse-db]
     joins:
       - id: FULFILLED_FROM
         keys:
@@ -123,14 +118,29 @@ queries:
             property: sku
     query: |
       MATCH (o:orders)-[:FULFILLED_FROM]->(i:inventory)
-      WHERE o.status = 'paid' AND i.on_hand >= o.quantity
-      RETURN
-        o.id AS orderId,
-        o.customer_name AS customerName,
-        o.sku AS sku,
-        o.quantity AS quantity,
-        i.warehouse AS warehouse,
-        i.on_hand AS availableStock
+      WHERE o.status = 'submitted'
+        AND o.outstanding_balance <= 0
+        AND (i.on_hand - i.reserved) >= o.quantity
+      RETURN o.id AS orderId, o.customer_name AS customerName, o.sku AS sku,
+             o.quantity AS quantity, i.warehouse AS warehouse,
+             i.on_hand AS onHand, i.reserved AS reserved,
+             (i.on_hand - i.reserved) AS availableStock
+
+  - id: orders-shipped
+    language: cypher
+    sources: [orders-db]
+    query: |
+      MATCH (o:orders) WHERE o.status = 'shipped'
+      RETURN o.id AS orderId, o.customer_name AS customerName, o.sku AS sku,
+             o.quantity AS quantity, o.status AS status
+
+  - id: orders-delivered
+    language: cypher
+    sources: [orders-db]
+    query: |
+      MATCH (o:orders) WHERE o.status = 'delivered'
+      RETURN o.id AS orderId, o.customer_name AS customerName, o.sku AS sku,
+             o.quantity AS quantity, o.status AS status
 ```
 
 ### `connections.json`
@@ -167,12 +177,12 @@ queries:
     "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
     "contentVersion": "1.0.0.0",
     "triggers": {
-      "When_Order_Is_Ready_To_Ship": {
+      "When_Order_Created": {
         "type": "ServiceProvider",
         "inputs": {
           "parameters": {
-            "queryId": "orders-ready-to-ship",
-            "changeTypes": ["ADD", "UPDATE", "DELETE"],
+            "queryId": "orders-created",
+            "changeTypes": ["ADD"],
             "includeInitialSnapshot": false
           },
           "serviceProviderConfiguration": {
@@ -185,25 +195,117 @@ queries:
       }
     },
     "actions": {
-      "Build_Fulfillment_Dispatch": {
-        "type": "Compose",
+      "Wait_For_Submitted": {
+        "type": "ServiceProvider",
         "inputs": {
-          "event": "@triggerBody()?['type']",
-          "orderId": "@coalesce(triggerBody()?['after']?['orderId'], triggerBody()?['before']?['orderId'])",
-          "customerName": "@coalesce(triggerBody()?['after']?['customerName'], triggerBody()?['before']?['customerName'])",
-          "sku": "@coalesce(triggerBody()?['after']?['sku'], triggerBody()?['before']?['sku'])",
-          "quantity": "@coalesce(triggerBody()?['after']?['quantity'], triggerBody()?['before']?['quantity'])",
-          "warehouse": "@coalesce(triggerBody()?['after']?['warehouse'], triggerBody()?['before']?['warehouse'])",
-          "availableStock": "@triggerBody()?['after']?['availableStock']",
-          "sequence": "@triggerBody()?['sequence']"
+          "parameters": {
+            "queryId": "orders-submitted",
+            "matchField": "orderId",
+            "matchValue": "@{triggerBody()?['after']?['orderId']}",
+            "timeoutSeconds": 240
+          },
+          "serviceProviderConfiguration": {
+            "connectionName": "drasi",
+            "operationId": "waitForQueryMatch",
+            "serviceProviderId": "/serviceProviders/drasi"
+          }
         },
         "runAfter": {}
+      },
+      "Wait_Until_Ready_To_Pick": {
+        "type": "ServiceProvider",
+        "inputs": {
+          "parameters": {
+            "queryId": "orders-ready-to-pick",
+            "matchField": "orderId",
+            "matchValue": "@{triggerBody()?['after']?['orderId']}",
+            "timeoutSeconds": 240
+          },
+          "serviceProviderConfiguration": {
+            "connectionName": "drasi",
+            "operationId": "waitForQueryMatch",
+            "serviceProviderId": "/serviceProviders/drasi"
+          }
+        },
+        "runAfter": {
+          "Wait_For_Submitted": ["Succeeded"]
+        }
+      },
+      "Pick_And_Reserve_Inventory": {
+        "type": "Http",
+        "inputs": {
+          "method": "POST",
+          "uri": "@{appsetting('WAREHOUSE_API_URL')}/reserve",
+          "headers": { "Content-Type": "application/json" },
+          "body": {
+            "orderId": "@body('Wait_Until_Ready_To_Pick')?['orderId']",
+            "sku": "@body('Wait_Until_Ready_To_Pick')?['sku']",
+            "quantity": "@body('Wait_Until_Ready_To_Pick')?['quantity']"
+          }
+        },
+        "runAfter": {
+          "Wait_Until_Ready_To_Pick": ["Succeeded"]
+        }
+      },
+      "Wait_For_Shipped": {
+        "type": "ServiceProvider",
+        "inputs": {
+          "parameters": {
+            "queryId": "orders-shipped",
+            "matchField": "orderId",
+            "matchValue": "@{triggerBody()?['after']?['orderId']}",
+            "timeoutSeconds": 240
+          },
+          "serviceProviderConfiguration": {
+            "connectionName": "drasi",
+            "operationId": "waitForQueryMatch",
+            "serviceProviderId": "/serviceProviders/drasi"
+          }
+        },
+        "runAfter": {
+          "Pick_And_Reserve_Inventory": ["Succeeded"]
+        }
+      },
+      "Wait_For_Delivered": {
+        "type": "ServiceProvider",
+        "inputs": {
+          "parameters": {
+            "queryId": "orders-delivered",
+            "matchField": "orderId",
+            "matchValue": "@{triggerBody()?['after']?['orderId']}",
+            "timeoutSeconds": 240
+          },
+          "serviceProviderConfiguration": {
+            "connectionName": "drasi",
+            "operationId": "waitForQueryMatch",
+            "serviceProviderId": "/serviceProviders/drasi"
+          }
+        },
+        "runAfter": {
+          "Wait_For_Shipped": ["Succeeded"]
+        }
+      },
+      "Complete_Order_Fulfillment": {
+        "type": "Compose",
+        "inputs": {
+          "orderId": "@triggerBody()?['after']?['orderId']",
+          "customerName": "@triggerBody()?['after']?['customerName']",
+          "sku": "@body('Wait_Until_Ready_To_Pick')?['sku']",
+          "quantity": "@body('Wait_Until_Ready_To_Pick')?['quantity']",
+          "warehouse": "@body('Pick_And_Reserve_Inventory')?['warehouse']",
+          "reservedStock": "@body('Pick_And_Reserve_Inventory')?['reserved']",
+          "remainingAvailableStock": "@body('Pick_And_Reserve_Inventory')?['availableAfterReservation']",
+          "status": "@body('Wait_For_Delivered')?['status']"
+        },
+        "runAfter": {
+          "Wait_For_Delivered": ["Succeeded"]
+        }
       }
     },
     "outputs": {
       "fulfillment": {
         "type": "Object",
-        "value": "@outputs('Build_Fulfillment_Dispatch')"
+        "value": "@outputs('Complete_Order_Fulfillment')"
       }
     }
   },
@@ -213,52 +315,55 @@ queries:
 
 ---
 
-## Run Locally
+## Run Locally & Watch in VS Code
 
-### Option A: Zero-Install Docker Compose Stack
-
-Starts Azurite, PostgreSQL (`Commerce`), MySQL (`Warehouse`), and the containerized Logic Apps Standard runtime (which automatically downloads the Drasi `postgres` and `mysql` plugins on first start):
+### Start Local Host (`func start` + VS Code Monitoring View)
 
 ```bash
 cd hosts/azure/logic-apps/samples/local-emulator-demo
-./scripts/run-demo.sh docker
-```
-
-Or run the self-contained end-to-end smoke test:
-
-```bash
-./scripts/smoke-test.sh
-```
-
-### Option B: Local `func start` + VS Code Logic Apps Designer
-
-Starts Azurite, PostgreSQL, and MySQL in Docker while running the Logic Apps Standard host natively via `func start`:
-
-```bash
-cd hosts/azure/logic-apps/samples/local-emulator-demo
+./scripts/run-demo.sh reset   # optional: start from clean database volumes
 ./scripts/run-demo.sh func
 ```
 
----
+In VS Code, right-click **`FulfillOrder/workflow.json`** → **`Overview`**, then click the **`Running`** run ID under **Runs history** to open the live visual Monitoring View.
 
-## Play With the Cross-Database Join
+### Drive State Transitions Step-by-Step
 
-With the demo running on `http://localhost:7071`, open a second terminal in `hosts/azure/logic-apps/samples/local-emulator-demo`:
+In a second terminal (`hosts/azure/logic-apps/samples/local-emulator-demo`):
 
 ```bash
-# 1. Trigger fulfillment from PostgreSQL: mark Order 1001 as paid (SKU-100 already has 10 in stock in MySQL)
-docker compose exec postgres \
-  psql -U drasi_user -d Commerce -c "UPDATE orders SET status = 'paid' WHERE id = 1001;"
+# 1. Create a new order (id=1001, qty=2 of SKU-100, $45.00 unpaid balance)
+#    -> Starts FulfillOrder; pauses at Wait_For_Submitted
+docker compose exec postgres psql -U drasi_user -d Commerce -c \
+  "INSERT INTO orders (customer_name, sku, quantity, outstanding_balance, status) VALUES ('Ada Lovelace', 'SKU-100', 2, 45.00, 'created');"
 
-# 2. Trigger fulfillment from MySQL: restock SKU-200 to 10 units (Order 1002 is already paid in PostgreSQL)
-docker compose exec mysql \
-  mysql -udrasi_user -pdrasi_password Warehouse -e "UPDATE inventory SET on_hand = 10 WHERE sku = 'SKU-200';"
+# 2. Submit the order
+#    -> Wait_For_Submitted turns green; pauses at Wait_Until_Ready_To_Pick (outstanding_balance is still 45.00)
+docker compose exec postgres psql -U drasi_user -d Commerce -c \
+  "UPDATE orders SET status = 'submitted' WHERE id = 1001;"
 
-# 3. Insert a brand-new paid order in PostgreSQL for stocked SKU-100
-docker compose exec postgres \
-  psql -U drasi_user -d Commerce -c "INSERT INTO orders (customer_name, sku, quantity, status) VALUES ('Grace Hopper', 'SKU-100', 1, 'paid');"
+# 3. Clear the outstanding balance to 0
+#    -> Cross-DB join `orders-ready-to-pick` matches!
+#    -> Pick_And_Reserve_Inventory reserves 2 units in MySQL (reserved=2) & sets orders.status='picked'
+#    -> Pauses at Wait_For_Shipped
+docker compose exec postgres psql -U drasi_user -d Commerce -c \
+  "UPDATE orders SET outstanding_balance = 0 WHERE id = 1001;"
 
-# 4. Inspect Succeeded FulfillOrder workflow runs in Logic Apps Standard
-curl -s "http://localhost:7071/runtime/webhooks/workflow/api/management/workflows/FulfillOrder/runs?api-version=2020-05-01-preview&code=drasi-local-emulator-master-key" \
-  | python3 -m json.tool
+#    Verify MySQL inventory reservation (on_hand=10, reserved=2):
+docker compose exec mysql mysql -udrasi_user -pdrasi_password Warehouse -e \
+  "SELECT sku, warehouse, on_hand, reserved, (on_hand - reserved) AS available FROM inventory;"
+
+# 4. Ship the order -> Wait_For_Shipped turns green; pauses at Wait_For_Delivered
+docker compose exec postgres psql -U drasi_user -d Commerce -c \
+  "UPDATE orders SET status = 'shipped' WHERE id = 1001;"
+
+# 5. Deliver the order -> Wait_For_Delivered & Complete_Order_Fulfillment turn green (Succeeded!)
+docker compose exec postgres psql -U drasi_user -d Commerce -c \
+  "UPDATE orders SET status = 'delivered' WHERE id = 1001;"
+```
+
+### Automated End-to-End Smoke Test (Docker Compose)
+
+```bash
+./scripts/smoke-test.sh
 ```

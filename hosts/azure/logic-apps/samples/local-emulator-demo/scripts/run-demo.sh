@@ -40,8 +40,11 @@ case "$mode" in
       exit 1
     fi
 
-    echo "==> Starting Azurite, PostgreSQL (Commerce), and MySQL (Warehouse)..."
-    docker compose -f "$demo_dir/docker-compose.yml" up -d --wait azurite postgres mysql
+    echo "==> Publishing Warehouse Reservation API..."
+    dotnet publish "$demo_dir/services/warehouse-api/WarehouseApi.csproj" -c Release -o "$demo_dir/services/warehouse-api/bin/publish" --nologo
+
+    echo "==> Starting Azurite, PostgreSQL (Commerce), MySQL (Warehouse), and Warehouse Reservation API..."
+    docker compose -f "$demo_dir/docker-compose.yml" up -d --build --wait azurite postgres mysql warehouse-api
 
     echo "==> Building native drasi_ffi and Logic Apps connector..."
     cargo build --release --manifest-path "$repo_root/native/Cargo.toml"
@@ -67,7 +70,9 @@ case "$mode" in
     ;;
 
   docker)
-    echo "==> Starting Azurite + PostgreSQL + MySQL + Logic Apps Standard container on http://localhost:${LOGICAPP_PORT:-7071} ..."
+    echo "==> Publishing Warehouse Reservation API..."
+    dotnet publish "$demo_dir/services/warehouse-api/WarehouseApi.csproj" -c Release -o "$demo_dir/services/warehouse-api/bin/publish" --nologo
+    echo "==> Starting Azurite + PostgreSQL + MySQL + Warehouse API + Logic Apps Standard container on http://localhost:${LOGICAPP_PORT:-7071} ..."
     docker compose -f "$demo_dir/docker-compose.yml" --profile app up --build
     ;;
 

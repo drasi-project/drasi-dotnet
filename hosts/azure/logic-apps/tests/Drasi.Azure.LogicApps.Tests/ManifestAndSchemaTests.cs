@@ -66,6 +66,7 @@ public sealed class ManifestAndSchemaTests
         Assert.Contains("sources", onInline.Properties.Manifest.Inputs.Required);
 
         Assert.Contains(expanded, o => o.Id == DrasiBrandConstants.Operations.GetQueryResults);
+        Assert.Contains(expanded, o => o.Id == DrasiBrandConstants.Operations.WaitForQueryMatch);
         Assert.Contains(expanded, o => o.Id == DrasiBrandConstants.Operations.PushGraphChange);
         Assert.Contains(expanded, o => o.Id == DrasiBrandConstants.Operations.EnsureQuery);
         Assert.Contains(expanded, o => o.Id == DrasiBrandConstants.Operations.RemoveQuery);

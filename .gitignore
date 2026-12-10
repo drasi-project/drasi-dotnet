@@ -15,6 +15,7 @@
 .vscode/
 *.code-workspace
 **/workflow-designtime/
+**/.debug/
 
 # Native artifacts copied next to samples
 *.dylib
