@@ -28,6 +28,7 @@
             "queryId": "orders-submitted",
             "matchField": "orderId",
             "matchValue": "@{triggerBody()?['after']?['orderId']}",
+            "initialWaitSeconds": 1,
             "timeoutSeconds": 240
           },
           "serviceProviderConfiguration": {
@@ -50,6 +51,7 @@
             "queryId": "orders-ready-to-pick",
             "matchField": "orderId",
             "matchValue": "@{triggerBody()?['after']?['orderId']}",
+            "initialWaitSeconds": 1,
             "timeoutSeconds": 240
           },
           "serviceProviderConfiguration": {
@@ -92,6 +94,7 @@
             "queryId": "orders-shipped",
             "matchField": "orderId",
             "matchValue": "@{triggerBody()?['after']?['orderId']}",
+            "initialWaitSeconds": 1,
             "timeoutSeconds": 240
           },
           "serviceProviderConfiguration": {
@@ -116,6 +119,7 @@
             "queryId": "orders-delivered",
             "matchField": "orderId",
             "matchValue": "@{triggerBody()?['after']?['orderId']}",
+            "initialWaitSeconds": 1,
             "timeoutSeconds": 240
           },
           "serviceProviderConfiguration": {

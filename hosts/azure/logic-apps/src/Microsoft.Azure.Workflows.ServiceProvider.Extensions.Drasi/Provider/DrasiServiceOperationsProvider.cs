@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -33,6 +34,8 @@ namespace Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.Provider;
 [ServiceOperationsProvider(Id = ServiceId, Name = ServiceName)]
 public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider, IServiceOperationsTriggerProvider
 {
+    private static readonly ConcurrentDictionary<string, DateTimeOffset> PrimedWaitKeys = new(StringComparer.Ordinal);
+
     private readonly IDrasiBackendFactory _backendFactory;
     private readonly DrasiStoragePathResolver _pathResolver;
     private readonly IReadOnlyList<ServiceOperation> _expandedOperations;
@@ -246,7 +249,21 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
         parameters.TryGetValue("matchValue", out var matchValueToken);
         var checkExisting = ReadOptionalBool(parameters, "checkExistingResults", defaultValue: true);
         var timeoutSeconds = Math.Clamp(ReadOptionalInt(parameters, "timeoutSeconds", defaultValue: 240), 1, 3600);
+        var initialWaitRaw = ReadOptionalNullableInt(parameters, "initialWaitSeconds");
         var allowedChangeTypes = ParseWaitChangeTypes(ReadStringArray(parameters, "changeTypes"));
+        var waitKey = $"{connectionOptions.EngineId}|{queryId}|{matchField}|{matchValueToken}";
+
+        var effectiveWaitSeconds = timeoutSeconds;
+        if (initialWaitRaw is > 0)
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (!PrimedWaitKeys.TryGetValue(waitKey, out var primedAt)
+                || now - primedAt > TimeSpan.FromMinutes(30))
+            {
+                PrimedWaitKeys[waitKey] = now;
+                effectiveWaitSeconds = Math.Clamp(initialWaitRaw.Value, 1, timeoutSeconds);
+            }
+        }
 
         await using var lease = await _backendFactory.AcquireAsync(connectionOptions, workflowAppLocation, ct)
             .ConfigureAwait(false);
@@ -257,6 +274,7 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
                 .ConfigureAwait(false);
             if (existing is not null)
             {
+                PrimedWaitKeys.TryRemove(waitKey, out _);
                 return new ServiceOperationResponse(existing, HttpStatusCode.OK);
             }
         }
@@ -308,11 +326,12 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
                 .ConfigureAwait(false);
             if (existingAfterSubscribe is not null)
             {
+                PrimedWaitKeys.TryRemove(waitKey, out _);
                 return new ServiceOperationResponse(existingAfterSubscribe, HttpStatusCode.OK);
             }
         }
 
-        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(effectiveWaitSeconds));
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
         using var cancelReg = linkedCts.Token.Register(() =>
         {
@@ -329,6 +348,7 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
         try
         {
             var matchedRow = await matchTcs.Task.ConfigureAwait(false);
+            PrimedWaitKeys.TryRemove(waitKey, out _);
             return new ServiceOperationResponse(matchedRow, HttpStatusCode.OK);
         }
         catch (TimeoutException)
@@ -836,12 +856,18 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
         InsensitiveDictionary<JToken> parameters,
         string parameterName,
         int defaultValue)
+        => ReadOptionalNullableInt(parameters, parameterName) ?? defaultValue;
+
+    private static int? ReadOptionalNullableInt(
+        InsensitiveDictionary<JToken> parameters,
+        string parameterName)
     {
         if (!parameters.TryGetValue(parameterName, out var token)
             || token is null
-            || token.Type == JTokenType.Null)
+            || token.Type == JTokenType.Null
+            || token.Type == JTokenType.Undefined)
         {
-            return defaultValue;
+            return null;
         }
 
         if (token.Type == JTokenType.Integer)
@@ -851,7 +877,7 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
 
         return int.TryParse(token.ToString(), System.Globalization.CultureInfo.InvariantCulture, out var parsed)
             ? parsed
-            : defaultValue;
+            : null;
     }
 
     private static IReadOnlyList<string> ReadStringArray(InsensitiveDictionary<JToken> parameters, string parameterName)

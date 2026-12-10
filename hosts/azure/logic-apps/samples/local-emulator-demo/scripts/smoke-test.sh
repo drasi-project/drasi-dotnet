@@ -139,17 +139,21 @@ print(json.loads(raw).get("properties", {}).get("status", "") if raw else "")
 get_action_status() {
   local run_id="$1"
   local action_name="$2"
+  local expanded
+  if [[ "$mode" == "func" ]]; then
+    expanded="$(curl -fsS "${base_url}/runtime/webhooks/workflow/api/management/workflows/FulfillOrder/runs/${run_id}?api-version=2020-05-01-preview&%24expand=properties/actions" 2>/dev/null || true)"
+  else
+    expanded="$(curl -fsS "${base_url}/runtime/webhooks/workflow/api/management/workflows/FulfillOrder/runs/${run_id}?api-version=2020-05-01-preview&%24expand=properties/actions&code=${master_key}" 2>/dev/null || true)"
+  fi
   python3 -c '
 import sys, json
 target = sys.argv[1]
 raw = sys.stdin.read().strip()
 if not raw:
     sys.exit(0)
-for a in json.loads(raw).get("value", []):
-    if a.get("name") == target:
-        print(a.get("properties", {}).get("status", ""))
-        break
-' "$action_name" <<<"$(query_run_detail_json "$run_id" "/actions")" 2>/dev/null || true
+actions = json.loads(raw).get("properties", {}).get("actions", {})
+print(actions.get(target, {}).get("status", ""))
+' "$action_name" <<<"$expanded" 2>/dev/null || true
 }
 
 wait_for_condition() {
@@ -171,24 +175,44 @@ echo "==> Publishing Warehouse Reservation API..."
 dotnet publish "$demo_dir/services/warehouse-api/WarehouseApi.csproj" -c Release -o "$demo_dir/services/warehouse-api/bin/publish" --nologo
 
 if [[ "$mode" == "func" ]]; then
-  echo "==> Starting PostgreSQL + MySQL + Warehouse API (mode: func)..."
   if nc -z 127.0.0.1 10000 >/dev/null 2>&1; then
     docker compose -f "$demo_dir/docker-compose.yml" up -d --build --wait postgres mysql warehouse-api
+    azurite_conn="UseDevelopmentStorage=true"
   else
     export SMOKE_STARTED_AZURITE=1
     export AZURITE_BLOB_PORT=10000
     export AZURITE_QUEUE_PORT=10001
     export AZURITE_TABLE_PORT=10002
     docker compose -f "$demo_dir/docker-compose.yml" up -d --build --wait azurite postgres mysql warehouse-api
+    azurite_conn="UseDevelopmentStorage=true"
   fi
 
-  mkdir -p "$smoke_drasi_dir/plugins"
+  mkdir -p "$smoke_drasi_dir/plugins" "$smoke_storage_root/site"
   cached_plugins="${TMPDIR:-/tmp}/drasi/local-order-fulfillment-demo/plugins"
   if [[ -d "$cached_plugins" ]]; then
     cp -f "$cached_plugins"/* "$smoke_drasi_dir/plugins/" 2>/dev/null || true
   fi
 
-  dotnet build "$demo_dir/DemoWorkflows.csproj" -c Release -o "$demo_dir/bin/output" --nologo >/dev/null
+  cp -R "$demo_dir/host.json" "$demo_dir/connections.json" "$demo_dir/drasi.yaml" "$demo_dir/FulfillOrder" "$smoke_storage_root/site/"
+  cat >"$smoke_storage_root/site/local.settings.json" <<EOF
+{
+  "IsEncrypted": false,
+  "Values": {
+    "AzureWebJobsStorage": "${azurite_conn}",
+    "FUNCTIONS_WORKER_RUNTIME": "dotnet",
+    "FUNCTIONS_INPROC_NET8_ENABLED": "1",
+    "WEBSITE_SITE_NAME": "drasi-smoke-$$",
+    "WORKFLOWS_SUBSCRIPTION_ID": "00000000-0000-0000-0000-000000000000",
+    "WORKFLOWS_RESOURCE_GROUP_NAME": "local-emulator",
+    "WORKFLOWS_LOCATION_NAME": "westus2",
+    "POSTGRES_HOST": "127.0.0.1",
+    "POSTGRES_PORT": "${POSTGRES_PORT}",
+    "MYSQL_HOST": "127.0.0.1",
+    "MYSQL_PORT": "${MYSQL_PORT}",
+    "WAREHOUSE_API_URL": "http://127.0.0.1:${WAREHOUSE_API_PORT}"
+  }
+}
+EOF
 
   inproc_func="$func_bin"
   if [[ -x "$(dirname "$func_bin")/in-proc8/func" ]]; then
@@ -196,19 +220,9 @@ if [[ "$mode" == "func" ]]; then
   fi
 
   (
-    cd "$demo_dir/bin/output"
+    cd "$smoke_storage_root/site"
     export DRASI_LOCAL_STORAGE_ROOT="${smoke_storage_root}"
-    export AzureWebJobsStorage="UseDevelopmentStorage=true"
-    export WEBSITE_SITE_NAME="drasi-smoke-$$"
-    export WEBSITE_HOSTNAME="localhost:${LOGICAPP_PORT}"
-    export FUNCTIONS_WORKER_RUNTIME="dotnet"
     export FUNCTIONS_INPROC_NET8_ENABLED="1"
-    export AZURE_FUNCTIONS_ENVIRONMENT="Development"
-    export POSTGRES_HOST="127.0.0.1"
-    export POSTGRES_PORT="${POSTGRES_PORT}"
-    export MYSQL_HOST="127.0.0.1"
-    export MYSQL_PORT="${MYSQL_PORT}"
-    export WAREHOUSE_API_URL="http://127.0.0.1:${WAREHOUSE_API_PORT}"
     exec "$inproc_func" host start --port "${LOGICAPP_PORT}" --no-build
   ) </dev/null >"$func_log" 2>&1 &
   func_pid=$!
@@ -266,36 +280,36 @@ if [[ -z "$run1_id" ]]; then
   dump_host_logs
   exit 1
 fi
-wait_for_condition "Order #1 ($run1_id) to start in Running state (awaiting Wait_For_Submitted)" 20 \
-  '[[ "$(get_run_status "$run1_id")" == "Running" && "$(get_action_status "$run1_id" Wait_For_Submitted)" != "Succeeded" ]]'
-echo "    Run #1 ($run1_id) is Running (awaiting Wait_For_Submitted)!"
+wait_for_condition "Order #1 ($run1_id) Monitoring View shows Wait_For_Submitted=Running" 20 \
+  '[[ "$(get_run_status "$run1_id")" == "Running" && "$(get_action_status "$run1_id" Wait_For_Submitted)" == "Running" ]]'
+echo "    Run #1 ($run1_id) Monitoring View shows Wait_For_Submitted = Running!"
 
 echo "==> [Order #1] Submitting order (status='submitted', balance still 45.00 -> waits at Wait_Until_Ready_To_Pick)..."
 docker compose -f "$demo_dir/docker-compose.yml" exec -T postgres \
   psql -U drasi_user -d Commerce -c "UPDATE orders SET status = 'submitted' WHERE id = 1001;"
 
-wait_for_condition "Order #1 ($run1_id) to complete Wait_For_Submitted and pause at Wait_Until_Ready_To_Pick" 20 \
-  '[[ "$(get_action_status "$run1_id" Wait_For_Submitted)" == "Succeeded" && "$(get_run_status "$run1_id")" == "Running" && "$(get_action_status "$run1_id" Pick_And_Reserve_Inventory)" != "Succeeded" ]]'
-echo "    Wait_For_Submitted Succeeded; Run #1 is Running (awaiting Wait_Until_Ready_To_Pick)!"
+wait_for_condition "Order #1 ($run1_id) Monitoring View shows Wait_For_Submitted=Succeeded and Wait_Until_Ready_To_Pick=Running" 20 \
+  '[[ "$(get_action_status "$run1_id" Wait_For_Submitted)" == "Succeeded" && "$(get_action_status "$run1_id" Wait_Until_Ready_To_Pick)" == "Running" ]]'
+echo "    Monitoring View shows Wait_For_Submitted = Succeeded, Wait_Until_Ready_To_Pick = Running!"
 
 echo "==> [Order #1] Clearing outstanding_balance = 0 -> triggers Pick_And_Reserve_Inventory..."
 docker compose -f "$demo_dir/docker-compose.yml" exec -T postgres \
   psql -U drasi_user -d Commerce -c "UPDATE orders SET outstanding_balance = 0 WHERE id = 1001;"
 
-wait_for_condition "Pick_And_Reserve_Inventory Succeeded, MySQL reserved=2, Postgres status='picked', paused at Wait_For_Shipped" 30 '
+wait_for_condition "Pick_And_Reserve_Inventory Succeeded, MySQL reserved=2, Postgres status='picked', Wait_For_Shipped=Running" 30 '
   reserved="$(docker compose -f "'"$demo_dir"'/docker-compose.yml" exec -T mysql mysql -N -s -udrasi_user -pdrasi_password Warehouse -e "SELECT reserved FROM inventory WHERE sku='\''SKU-100'\'';" 2>/dev/null | tr -d "[:space:]")"
   pg_status="$(docker compose -f "'"$demo_dir"'/docker-compose.yml" exec -T postgres psql -t -A -U drasi_user -d Commerce -c "SELECT status FROM orders WHERE id=1001;" 2>/dev/null | tr -d "[:space:]")"
-  [[ "$reserved" == "2" && "$pg_status" == "picked" && "$(get_action_status "$run1_id" Pick_And_Reserve_Inventory)" == "Succeeded" && "$(get_run_status "$run1_id")" == "Running" ]]
+  [[ "$reserved" == "2" && "$pg_status" == "picked" && "$(get_action_status "$run1_id" Pick_And_Reserve_Inventory)" == "Succeeded" && "$(get_action_status "$run1_id" Wait_For_Shipped)" == "Running" ]]
 '
-echo "    Order #1 picked! MySQL SKU-100 reserved=2 (8 available), Postgres status='picked', awaiting Wait_For_Shipped."
+echo "    Order #1 picked! MySQL SKU-100 reserved=2 (8 available), Postgres status='picked', Wait_For_Shipped = Running."
 
 echo "==> [Order #1] Marking status='shipped'..."
 docker compose -f "$demo_dir/docker-compose.yml" exec -T postgres \
   psql -U drasi_user -d Commerce -c "UPDATE orders SET status = 'shipped' WHERE id = 1001;"
 
-wait_for_condition "Order #1 ($run1_id) to complete Wait_For_Shipped and pause at Wait_For_Delivered" 20 \
-  '[[ "$(get_action_status "$run1_id" Wait_For_Shipped)" == "Succeeded" && "$(get_run_status "$run1_id")" == "Running" ]]'
-echo "    Wait_For_Shipped Succeeded; Run #1 is Running (awaiting Wait_For_Delivered)!"
+wait_for_condition "Order #1 ($run1_id) Monitoring View shows Wait_For_Shipped=Succeeded and Wait_For_Delivered=Running" 20 \
+  '[[ "$(get_action_status "$run1_id" Wait_For_Shipped)" == "Succeeded" && "$(get_action_status "$run1_id" Wait_For_Delivered)" == "Running" ]]'
+echo "    Monitoring View shows Wait_For_Shipped = Succeeded, Wait_For_Delivered = Running!"
 
 echo "==> [Order #1] Marking status='delivered'..."
 docker compose -f "$demo_dir/docker-compose.yml" exec -T postgres \
@@ -326,26 +340,26 @@ if [[ -z "$run2_id" ]]; then
   exit 1
 fi
 
-wait_for_condition "Order #2 ($run2_id) to pass Wait_For_Submitted and pause Running at Wait_Until_Ready_To_Pick" 20 \
-  '[[ "$(get_action_status "$run2_id" Wait_For_Submitted)" == "Succeeded" && "$(get_run_status "$run2_id")" == "Running" && "$(get_action_status "$run2_id" Pick_And_Reserve_Inventory)" != "Succeeded" ]]'
-echo "    Run #2 ($run2_id) is Running at Wait_Until_Ready_To_Pick (waiting on MySQL stock for SKU-200)!"
+wait_for_condition "Order #2 ($run2_id) Monitoring View shows Wait_For_Submitted=Succeeded and Wait_Until_Ready_To_Pick=Running" 20 \
+  '[[ "$(get_action_status "$run2_id" Wait_For_Submitted)" == "Succeeded" && "$(get_action_status "$run2_id" Wait_Until_Ready_To_Pick)" == "Running" ]]'
+echo "    Run #2 ($run2_id) Monitoring View shows Wait_Until_Ready_To_Pick = Running (waiting on MySQL stock for SKU-200)!"
 
 echo "==> [Order #2] Restocking SKU-200 to on_hand=10 in MySQL -> unblocks Pick_And_Reserve_Inventory..."
 docker compose -f "$demo_dir/docker-compose.yml" exec -T mysql \
   mysql -udrasi_user -pdrasi_password Warehouse -e "UPDATE inventory SET on_hand = 10 WHERE sku = 'SKU-200';"
 
-wait_for_condition "MySQL SKU-200 reserved=3 and Order 1002 status='picked'" 30 '
+wait_for_condition "MySQL SKU-200 reserved=3, Order 1002 status='picked', Wait_For_Shipped=Running" 30 '
   reserved="$(docker compose -f "'"$demo_dir"'/docker-compose.yml" exec -T mysql mysql -N -s -udrasi_user -pdrasi_password Warehouse -e "SELECT reserved FROM inventory WHERE sku='\''SKU-200'\'';" 2>/dev/null | tr -d "[:space:]")"
   pg_status="$(docker compose -f "'"$demo_dir"'/docker-compose.yml" exec -T postgres psql -t -A -U drasi_user -d Commerce -c "SELECT status FROM orders WHERE id=1002;" 2>/dev/null | tr -d "[:space:]")"
-  [[ "$reserved" == "3" && "$pg_status" == "picked" && "$(get_action_status "$run2_id" Pick_And_Reserve_Inventory)" == "Succeeded" && "$(get_run_status "$run2_id")" == "Running" ]]
+  [[ "$reserved" == "3" && "$pg_status" == "picked" && "$(get_action_status "$run2_id" Pick_And_Reserve_Inventory)" == "Succeeded" && "$(get_action_status "$run2_id" Wait_For_Shipped)" == "Running" ]]
 '
-echo "    Order #2 picked! MySQL SKU-200 reserved=3 (7 available), awaiting Wait_For_Shipped."
+echo "    Order #2 picked! MySQL SKU-200 reserved=3 (7 available), Wait_For_Shipped = Running."
 
 echo "==> [Order #2] Shipping and delivering Order 1002..."
 docker compose -f "$demo_dir/docker-compose.yml" exec -T postgres \
   psql -U drasi_user -d Commerce -c "UPDATE orders SET status = 'shipped' WHERE id = 1002;"
-wait_for_condition "Order #2 ($run2_id) completed Wait_For_Shipped" 20 \
-  '[[ "$(get_action_status "$run2_id" Wait_For_Shipped)" == "Succeeded" && "$(get_run_status "$run2_id")" == "Running" ]]'
+wait_for_condition "Order #2 ($run2_id) Monitoring View shows Wait_For_Shipped=Succeeded and Wait_For_Delivered=Running" 20 \
+  '[[ "$(get_action_status "$run2_id" Wait_For_Shipped)" == "Succeeded" && "$(get_action_status "$run2_id" Wait_For_Delivered)" == "Running" ]]'
 docker compose -f "$demo_dir/docker-compose.yml" exec -T postgres \
   psql -U drasi_user -d Commerce -c "UPDATE orders SET status = 'delivered' WHERE id = 1002;"
 

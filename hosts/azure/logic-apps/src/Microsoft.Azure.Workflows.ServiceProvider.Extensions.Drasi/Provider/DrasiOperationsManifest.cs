@@ -538,6 +538,12 @@ internal static class DrasiOperationsManifest
                             Description = "Resolve immediately if a matching row is already present in the query's current result set.",
                             Default = JToken.FromObject(true),
                         },
+                        ["initialWaitSeconds"] = new SwaggerSchema
+                        {
+                            Type = SwaggerSchemaType.Integer,
+                            Title = "Initial Probe Window (Seconds)",
+                            Description = "Optional short wait on the first attempt before returning 408 RequestTimeout so Logic Apps Monitoring View immediately displays the step as Running.",
+                        },
                         ["timeoutSeconds"] = new SwaggerSchema
                         {
                             Type = SwaggerSchemaType.Integer,

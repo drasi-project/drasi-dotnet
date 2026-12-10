@@ -237,6 +237,53 @@ public sealed class ActionsIntegrationTests
             }));
         Assert.Equal(HttpStatusCode.OK, immediateResp.HttpStatus);
         Assert.Equal("Bob", immediateResp.Body["owner"]?.ToString());
+
+        // 4. initialWaitSeconds primes on first call across separate provider instances, then waits full timeoutSeconds
+        var firstProbeResp = await provider.InvokeOperation(
+            DrasiBrandConstants.Operations.WaitForQueryMatch,
+            conn,
+            TempTestScope.CreateRequest(new InsensitiveDictionary<JToken>
+            {
+                ["queryId"] = "stage-ready",
+                ["matchField"] = "ticketNum",
+                ["matchValue"] = "777",
+                ["initialWaitSeconds"] = 1,
+                ["timeoutSeconds"] = 15,
+            }));
+        Assert.Equal(HttpStatusCode.RequestTimeout, firstProbeResp.HttpStatus);
+
+        var secondProviderInstance = new DrasiServiceOperationsProvider(scope.BackendFactory, scope.PathResolver);
+        var secondWaitTask = secondProviderInstance.InvokeOperation(
+            DrasiBrandConstants.Operations.WaitForQueryMatch,
+            conn,
+            TempTestScope.CreateRequest(new InsensitiveDictionary<JToken>
+            {
+                ["queryId"] = "stage-ready",
+                ["matchField"] = "ticketNum",
+                ["matchValue"] = "777",
+                ["initialWaitSeconds"] = 1,
+                ["timeoutSeconds"] = 15,
+            }));
+
+        await Task.Delay(1500);
+        Assert.False(secondWaitTask.IsCompleted); // Still waiting past 1s because first call already primed
+
+        await secondProviderInstance.InvokeOperation(
+            DrasiBrandConstants.Operations.PushGraphChange,
+            conn,
+            TempTestScope.CreateRequest(new InsensitiveDictionary<JToken>
+            {
+                ["sourceId"] = "ticket-src",
+                ["operation"] = "Insert",
+                ["elementType"] = "Node",
+                ["id"] = "t-777",
+                ["labels"] = new JArray("Ticket"),
+                ["properties"] = new JObject { ["num"] = 777, ["stage"] = "approved", ["owner"] = "Grace" },
+            }));
+
+        var secondResp = await secondWaitTask;
+        Assert.Equal(HttpStatusCode.OK, secondResp.HttpStatus);
+        Assert.Equal("Grace", secondResp.Body["owner"]?.ToString());
     }
 
     [Fact]

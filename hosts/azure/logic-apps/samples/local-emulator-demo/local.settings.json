@@ -12,6 +12,7 @@
     "WORKFLOWS_SUBSCRIPTION_ID": "00000000-0000-0000-0000-000000000000",
     "WORKFLOWS_RESOURCE_GROUP_NAME": "local-emulator",
     "WORKFLOWS_LOCATION_NAME": "westus2",
-    "APP_KIND": "workflowapp"
+    "APP_KIND": "workflowapp",
+    "languageWorkers__node__defaultExecutablePath": "/Users/danielgerlag/.azurelogicapps/dependencies/NodeJs/node-v22.23.5-darwin-arm64/bin/node"
   }
 }

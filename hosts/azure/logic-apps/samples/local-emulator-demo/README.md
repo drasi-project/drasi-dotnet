@@ -325,7 +325,7 @@ cd hosts/azure/logic-apps/samples/local-emulator-demo
 ./scripts/run-demo.sh func
 ```
 
-In VS Code, right-click **`FulfillOrder/workflow.json`** → **`Overview`**, then click the **`Running`** run ID under **Runs history** to open the live visual Monitoring View.
+In VS Code, right-click **`FulfillOrder/workflow.json`** → **`Overview`**, then click the **`Running`** run ID under **Runs history** to open the Monitoring View. Click **`↻ Refresh`** in the top-left toolbar of the Monitoring View tab after each SQL update below to see the completed green checkmarks and the active **`In progress`** step advance.
 
 ### Drive State Transitions Step-by-Step
 
