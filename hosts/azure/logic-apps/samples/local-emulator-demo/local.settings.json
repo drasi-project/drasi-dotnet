@@ -1,0 +1,17 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "FUNCTIONS_WORKER_RUNTIME": "dotnet",
+    "FUNCTIONS_INPROC_NET8_ENABLED": "1",
+    "POSTGRES_HOST": "localhost",
+    "POSTGRES_PORT": "5844",
+    "MYSQL_HOST": "localhost",
+    "MYSQL_PORT": "3320",
+    "WAREHOUSE_API_URL": "http://localhost:8085",
+    "WORKFLOWS_SUBSCRIPTION_ID": "00000000-0000-0000-0000-000000000000",
+    "WORKFLOWS_RESOURCE_GROUP_NAME": "local-emulator",
+    "WORKFLOWS_LOCATION_NAME": "westus2",
+    "APP_KIND": "workflowapp"
+  }
+}

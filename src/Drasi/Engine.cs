@@ -589,6 +589,36 @@ public sealed class Engine : IAsyncDisposable, IDisposable
         return ParseHostInfo(json);
     }
 
+    /// <summary>
+    /// Parses a Cypher or GQL continuous query and extracts its <c>RETURN</c>
+    /// column names and inferred JSON types, optionally enriched with a
+    /// <see cref="GraphSchema"/>.
+    /// </summary>
+    public static QueryProjectionSchema DescribeQuery(
+        string query,
+        QueryLanguage language = QueryLanguage.Cypher,
+        GraphSchema? graphSchema = null)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(query);
+        Native.EnsureLoaded();
+        var lang = language == QueryLanguage.Gql ? "gql" : "cypher";
+        string? schemaJson = null;
+        if (graphSchema is not null)
+        {
+            var schemaObj = new JsonObject
+            {
+                ["nodes"] = graphSchema.Nodes.DeepClone(),
+                ["relations"] = graphSchema.Relations.DeepClone(),
+            };
+            schemaJson = schemaObj.ToJsonString();
+        }
+
+        var json = Native.TakeString(
+            Native.drasi_describe_query(lang, query, schemaJson),
+            "DescribeQuery");
+        return ParseQueryProjectionSchema(json);
+    }
+
     public static Task<IReadOnlyList<PluginSearchResult>> SearchPluginsAsync(
         string? query = null,
         CancellationToken cancellationToken = default)
@@ -1635,6 +1665,39 @@ public sealed class Engine : IAsyncDisposable, IDisposable
             Nodes = node["nodes"] as JsonObject ?? [],
             Relations = node["relations"] as JsonObject ?? [],
             SourcesWithoutSchema = Strings(node, "sources_without_schema", "sourcesWithoutSchema"),
+        };
+    }
+
+    internal static QueryProjectionSchema ParseQueryProjectionSchema(string json)
+    {
+        var node = JsonNode.Parse(json) as JsonObject
+            ?? throw new DrasiException(DrasiErrorCodes.EngineFailure, "DescribeQuery returned a non-object");
+        var lang = Str(node, "language");
+        var columns = new List<ProjectedColumn>();
+        if (node["columns"] is JsonArray array)
+        {
+            foreach (var item in array)
+            {
+                if (item is not JsonObject col)
+                {
+                    continue;
+                }
+
+                columns.Add(new ProjectedColumn
+                {
+                    Name = Str(col, "name") ?? "",
+                    DataType = Str(col, "dataType", "data_type") ?? "any",
+                });
+            }
+        }
+
+        return new QueryProjectionSchema
+        {
+            Language = string.Equals(lang, "gql", StringComparison.OrdinalIgnoreCase)
+                ? QueryLanguage.Gql
+                : QueryLanguage.Cypher,
+            IsAggregation = node["isAggregation"]?.GetValue<bool>() ?? false,
+            Columns = columns,
         };
     }
 

@@ -1,0 +1,93 @@
+# Logic Apps Standard + Drasi runtime image for ACA, AKS, and local Docker emulator runs.
+#
+# Note: Azure Logic Apps Standard in-process .NET 8 runtime (Microsoft.Azure.Functions.dotnet:4-dotnet8.0)
+# is published by Microsoft as linux/amd64. Cross-compile drasi_ffi to x86_64-unknown-linux-gnu on the
+# host architecture ($BUILDPLATFORM) so image builds stay fast on both x64 and Apple Silicon.
+#
+# Build from repository root:
+#   docker build --platform linux/amd64 -f hosts/azure/logic-apps/docker/Dockerfile.logicapps-drasi -t drasi-logicapps:local .
+
+FROM --platform=$BUILDPLATFORM rust:1.83-bookworm AS native-build
+RUN dpkg --add-architecture amd64 && \
+    apt-get update && apt-get install -y --no-install-recommends \
+    clang \
+    libclang-dev \
+    gcc-x86-64-linux-gnu \
+    g++-x86-64-linux-gnu \
+    libc6-dev-amd64-cross \
+    cmake \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG CARGO_BUILD_JOBS=1
+ARG CARGO_PROFILE_RELEASE_LTO=off
+WORKDIR /src
+COPY rust-toolchain.toml ./
+RUN rustup target add x86_64-unknown-linux-gnu
+COPY native ./native
+RUN CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+    CXX_x86_64_unknown_linux_gnu=x86_64-linux-gnu-g++ \
+    CXXFLAGS_x86_64_unknown_linux_gnu="-O1 -g0" \
+    CFLAGS_x86_64_unknown_linux_gnu="-O2 -g0" \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+    NUM_JOBS=1 \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS}" \
+    CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO}" \
+    cargo build --release --target x86_64-unknown-linux-gnu -j "${CARGO_BUILD_JOBS}" --manifest-path native/Cargo.toml
+
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:8.0 AS dotnet-build
+ARG NUGET_RESTORE_SOURCES=https://api.nuget.org/v3/index.json
+ARG WORKFLOWS_BUNDLE_VERSION=1.194.31
+WORKDIR /src
+
+# Cache NuGet restore and the 256MB ExtensionBundle.Workflows download before copying source code
+COPY src/Drasi/Drasi.csproj ./src/Drasi/
+COPY hosts/azure/logic-apps/Directory.Build.props ./hosts/azure/logic-apps/
+COPY hosts/azure/logic-apps/src/Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi/Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.csproj ./hosts/azure/logic-apps/src/Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi/
+COPY hosts/azure/logic-apps/src/Drasi.Azure.LogicApps.Cli/Drasi.Azure.LogicApps.Cli.csproj ./hosts/azure/logic-apps/src/Drasi.Azure.LogicApps.Cli/
+RUN dotnet restore hosts/azure/logic-apps/src/Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi/Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.csproj \
+    -p:RestoreSources="${NUGET_RESTORE_SOURCES}" --disable-parallel --nologo && \
+    dotnet restore hosts/azure/logic-apps/src/Drasi.Azure.LogicApps.Cli/Drasi.Azure.LogicApps.Cli.csproj \
+    -p:RestoreSources="${NUGET_RESTORE_SOURCES}" --disable-parallel --nologo && \
+    curl -fsSL "https://cdn.functions.azure.com/public/ExtensionBundles/Microsoft.Azure.Functions.ExtensionBundle.Workflows/${WORKFLOWS_BUNDLE_VERSION}/Microsoft.Azure.Functions.ExtensionBundle.Workflows.${WORKFLOWS_BUNDLE_VERSION}_any-any.zip" \
+       -o /tmp/workflows-bundle.zip
+
+COPY src/Drasi ./src/Drasi
+COPY hosts/azure/logic-apps ./hosts/azure/logic-apps
+COPY README.md LICENSE ./
+
+RUN dotnet publish hosts/azure/logic-apps/src/Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi/Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.csproj \
+    -c Release -o /out/connector --no-restore --nologo && \
+    dotnet publish hosts/azure/logic-apps/src/Drasi.Azure.LogicApps.Cli/Drasi.Azure.LogicApps.Cli.csproj \
+    -c Release -o /out/cli --no-restore --nologo
+
+COPY --from=native-build /src/native/target/x86_64-unknown-linux-gnu/release/libdrasi_ffi.so /out/connector/libdrasi_ffi.so
+
+RUN mkdir -p "/out/FuncExtensionBundles/Microsoft.Azure.Functions.ExtensionBundle.Workflows/${WORKFLOWS_BUNDLE_VERSION}" && \
+    dotnet /out/cli/dotnet-drasi-logicapps.dll extract-zip \
+      --zip /tmp/workflows-bundle.zip \
+      --dest "/out/FuncExtensionBundles/Microsoft.Azure.Functions.ExtensionBundle.Workflows/${WORKFLOWS_BUNDLE_VERSION}" && \
+    dotnet /out/cli/dotnet-drasi-logicapps.dll register-bundle \
+      --bundle-root /out/FuncExtensionBundles \
+      --connector-dir /out/connector \
+      --verify
+
+FROM --platform=linux/amd64 mcr.microsoft.com/azure-functions/dotnet:4-dotnet8.0 AS runtime
+ENV AzureWebJobsScriptRoot=/home/site/wwwroot \
+    FUNCTIONS_EXTENSION_VERSION=~4 \
+    FUNCTIONS_WORKER_RUNTIME=dotnet \
+    FUNCTIONS_INPROC_NET8_ENABLED=1 \
+    DOTNET_EnableWriteXorExecute=0 \
+    ASPNETCORE_URLS=http://+:80
+
+COPY --from=dotnet-build /out/connector/libdrasi_ffi.so /opt/drasi-logicapps/connector/libdrasi_ffi.so
+COPY --from=dotnet-build /out/FuncExtensionBundles /FuncExtensionBundles
+
+RUN mkdir -p /home/.azure-functions-core-tools/Functions && \
+    ln -s /FuncExtensionBundles /home/.azure-functions-core-tools/Functions/ExtensionBundles && \
+    mkdir -p /root/.azure-functions-core-tools/Functions && \
+    ln -s /FuncExtensionBundles /root/.azure-functions-core-tools/Functions/ExtensionBundles
+
+ENV DRASI_NATIVE_LIB_PATH=/opt/drasi-logicapps/connector/libdrasi_ffi.so
+WORKDIR /home/site/wwwroot
+CMD ["/azure-functions-host/Microsoft.Azure.WebJobs.Script.WebHost"]
