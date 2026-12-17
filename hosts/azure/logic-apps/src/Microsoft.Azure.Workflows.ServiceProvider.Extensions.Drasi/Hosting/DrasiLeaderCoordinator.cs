@@ -50,11 +50,12 @@ public sealed class DrasiLeaderCoordinator
     public async Task<DrasiLeaderLease> AcquireAsync(
         string engineId,
         bool enableLeaderElection,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool waitForLeadership = true)
     {
         if (!enableLeaderElection || _lockManager is null)
         {
-            return new DrasiLeaderLease(null, null, _logger, _renewInterval);
+            return new DrasiLeaderLease(null, null, _logger, _leaseDuration, _renewInterval);
         }
 
         var siteName = DrasiStoragePathResolver.SanitizeSegment(
@@ -69,6 +70,7 @@ public sealed class DrasiLeaderCoordinator
         {
             try
             {
+                var attemptStart = DateTimeOffset.UtcNow;
                 var handle = await _lockManager.TryLockAsync(
                     account: null,
                     lockId: lockId,
@@ -83,8 +85,34 @@ public sealed class DrasiLeaderCoordinator
                         "Acquired Drasi leader lease '{LockId}' for owner '{OwnerId}'.",
                         lockId,
                         ownerId);
-                    return new DrasiLeaderLease(_lockManager, handle, _logger, _renewInterval);
+                    return new DrasiLeaderLease(
+                        _lockManager,
+                        handle,
+                        _logger,
+                        _leaseDuration,
+                        _renewInterval,
+                        attemptStart);
                 }
+
+                if (!waitForLeadership)
+                {
+                    string? currentOwner = null;
+                    try
+                    {
+                        currentOwner = await _lockManager
+                            .GetLockOwnerAsync(null, lockId, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+
+                    throw new DrasiNotLeaderException(engineId, currentOwner);
+                }
+            }
+            catch (DrasiNotLeaderException)
+            {
+                throw;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -92,6 +120,11 @@ public sealed class DrasiLeaderCoordinator
             }
             catch (Exception ex)
             {
+                if (!waitForLeadership)
+                {
+                    throw new DrasiNotLeaderException(engineId, currentLeaderId: null, ex);
+                }
+
                 _logger.LogWarning(ex, "Transient error acquiring Drasi leader lease '{LockId}'; retrying.", lockId);
             }
 
@@ -103,11 +136,30 @@ public sealed class DrasiLeaderCoordinator
     }
 }
 
+public sealed class DrasiNotLeaderException : InvalidOperationException
+{
+    public DrasiNotLeaderException(string engineId, string? currentLeaderId = null, Exception? innerException = null)
+        : base(
+            $"Embedded Drasi engine '{engineId}' is currently owned by another leader worker" +
+            (string.IsNullOrWhiteSpace(currentLeaderId) ? string.Empty : $" ('{currentLeaderId}')") +
+            ". Retry so the request routes to the leader, or use remote drasi-server mode for multi-worker action scale-out.",
+            innerException)
+    {
+        EngineId = engineId;
+        CurrentLeaderId = currentLeaderId;
+    }
+
+    public string EngineId { get; }
+
+    public string? CurrentLeaderId { get; }
+}
+
 public sealed class DrasiLeaderLease : IAsyncDisposable
 {
     private readonly IDistributedLockManager? _lockManager;
     private readonly IDistributedLock? _handle;
     private readonly ILogger _logger;
+    private readonly TimeSpan _leaseDuration;
     private readonly CancellationTokenSource _leaseLostCts = new();
     private readonly Task? _renewalLoop;
     private int _disposed;
@@ -116,39 +168,89 @@ public sealed class DrasiLeaderLease : IAsyncDisposable
         IDistributedLockManager? lockManager,
         IDistributedLock? handle,
         ILogger logger,
-        TimeSpan renewInterval)
+        TimeSpan leaseDuration,
+        TimeSpan renewInterval,
+        DateTimeOffset? acquiredAtUtc = null)
     {
         _lockManager = lockManager;
         _handle = handle;
         _logger = logger;
+        _leaseDuration = leaseDuration;
 
         if (_lockManager is not null && _handle is not null)
         {
-            _renewalLoop = Task.Run(() => RenewLoopAsync(renewInterval));
+            var initialExpiry = (acquiredAtUtc ?? DateTimeOffset.UtcNow) + leaseDuration;
+            _renewalLoop = Task.Run(() => RenewLoopAsync(renewInterval, initialExpiry));
         }
     }
 
-    /// <summary>Signaled immediately if background blob-lease renewal fails.</summary>
+    /// <summary>Signaled immediately if background blob-lease renewal fails or approaches expiry.</summary>
     public CancellationToken LeaseLostToken => _leaseLostCts.Token;
 
     public bool IsDistributedLease => _handle is not null;
 
-    private async Task RenewLoopAsync(TimeSpan renewInterval)
+    private async Task RenewLoopAsync(TimeSpan renewInterval, DateTimeOffset leaseExpiresAtUtc)
     {
+        var safetyMargin = TimeSpan.FromMilliseconds(
+            Math.Clamp(_leaseDuration.TotalMilliseconds / 4.0, 25.0, 2000.0));
+
         try
         {
             while (!_leaseLostCts.IsCancellationRequested)
             {
-                await Task.Delay(renewInterval, _leaseLostCts.Token).ConfigureAwait(false);
-                var renewed = await _lockManager!
-                    .RenewAsync(_handle!, _leaseLostCts.Token)
-                    .ConfigureAwait(false);
+                var deadline = leaseExpiresAtUtc - safetyMargin;
+                var untilDeadline = deadline - DateTimeOffset.UtcNow;
+                if (untilDeadline <= TimeSpan.Zero)
+                {
+                    _logger.LogWarning(
+                        "Drasi leader lease '{LockId}' reached expiry deadline before renewal; signaling engine shutdown.",
+                        _handle!.LockId);
+                    await _leaseLostCts.CancelAsync().ConfigureAwait(false);
+                    return;
+                }
+
+                var delay = renewInterval < untilDeadline ? renewInterval : untilDeadline;
+                await Task.Delay(delay, _leaseLostCts.Token).ConfigureAwait(false);
+
+                var attemptStart = DateTimeOffset.UtcNow;
+                var remaining = (leaseExpiresAtUtc - safetyMargin) - attemptStart;
+                if (remaining <= TimeSpan.Zero)
+                {
+                    _logger.LogWarning(
+                        "Drasi leader lease '{LockId}' expired before renewal could start; signaling engine shutdown.",
+                        _handle!.LockId);
+                    await _leaseLostCts.CancelAsync().ConfigureAwait(false);
+                    return;
+                }
+
+                using var attemptTimeoutCts = new CancellationTokenSource(remaining);
+                using var linkedRenewCts = CancellationTokenSource.CreateLinkedTokenSource(
+                    _leaseLostCts.Token,
+                    attemptTimeoutCts.Token);
+
+                var renewTask = _lockManager!.RenewAsync(_handle!, linkedRenewCts.Token);
+                var timeoutTask = Task.Delay(remaining, _leaseLostCts.Token);
+                var completed = await Task.WhenAny(renewTask, timeoutTask).ConfigureAwait(false);
+
+                if (completed != renewTask)
+                {
+                    _logger.LogWarning(
+                        "Drasi leader lease '{LockId}' renewal stalled past safety deadline ({RemainingMs}ms); signaling engine shutdown before expiry.",
+                        _handle!.LockId,
+                        (int)remaining.TotalMilliseconds);
+                    await _leaseLostCts.CancelAsync().ConfigureAwait(false);
+                    return;
+                }
+
+                var renewed = await renewTask.ConfigureAwait(false);
                 if (!renewed)
                 {
                     _logger.LogWarning("Lost Drasi leader lease '{LockId}'; signaling engine shutdown.", _handle!.LockId);
                     await _leaseLostCts.CancelAsync().ConfigureAwait(false);
                     return;
                 }
+
+                leaseExpiresAtUtc = attemptStart + _leaseDuration;
             }
         }
         catch (OperationCanceledException) when (_leaseLostCts.IsCancellationRequested)

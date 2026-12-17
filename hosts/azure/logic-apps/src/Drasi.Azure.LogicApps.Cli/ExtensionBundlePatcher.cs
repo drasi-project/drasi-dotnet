@@ -393,17 +393,41 @@ public static class ExtensionBundlePatcher
                 if (norm.StartsWith("lib/net8.0/", StringComparison.OrdinalIgnoreCase)
                     && norm.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
                 {
-                    entry.ExtractToFile(Path.Combine(libDir, entry.Name), overwrite: true);
+                    var dest = ResolveContainedPath(libDir, entry.Name, entry.FullName);
+                    entry.ExtractToFile(dest, overwrite: true);
                 }
                 else if (norm.StartsWith("runtimes/", StringComparison.OrdinalIgnoreCase))
                 {
                     var relative = norm["runtimes/".Length..];
-                    var dest = Path.Combine(runtimesDir, relative.Replace('/', Path.DirectorySeparatorChar));
+                    var dest = ResolveContainedPath(
+                        runtimesDir,
+                        relative.Replace('/', Path.DirectorySeparatorChar),
+                        entry.FullName);
                     Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
                     entry.ExtractToFile(dest, overwrite: true);
                 }
             }
         }
+    }
+
+    private static string ResolveContainedPath(string rootDirectory, string relativePath, string entryFullName)
+    {
+        var fullRoot = Path.GetFullPath(rootDirectory);
+        var fullRootWithSep = fullRoot.EndsWith(Path.DirectorySeparatorChar)
+            ? fullRoot
+            : fullRoot + Path.DirectorySeparatorChar;
+        var fullDest = Path.GetFullPath(Path.Combine(fullRoot, relativePath));
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        if (!fullDest.StartsWith(fullRootWithSep, comparison))
+        {
+            throw new InvalidOperationException(
+                $"Package entry '{entryFullName}' resolves outside the staging directory '{fullRoot}'.");
+        }
+
+        return fullDest;
     }
 
     private static void CopyRuntimesTree(string sourceRuntimes, string destRuntimes, List<string> copied)

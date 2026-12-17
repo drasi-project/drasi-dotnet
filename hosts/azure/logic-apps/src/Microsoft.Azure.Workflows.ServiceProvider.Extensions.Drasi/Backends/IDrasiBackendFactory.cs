@@ -46,7 +46,8 @@ public sealed class DrasiBackendFactory : IDrasiBackendFactory
     public async Task<IDrasiBackendLease> AcquireAsync(
         DrasiConnectionOptions options,
         string? workflowAppLocation = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool waitForLeadership = true)
     {
         ArgumentNullException.ThrowIfNull(options);
         var key = options.ComputeCacheKey();
@@ -83,12 +84,30 @@ public sealed class DrasiBackendFactory : IDrasiBackendFactory
 
         try
         {
-            await entry.Backend.EnsureStartedAsync(workflowAppLocation, cancellationToken).ConfigureAwait(false);
+            await entry.Backend
+                .EnsureStartedAsync(workflowAppLocation, cancellationToken, waitForLeadership)
+                .ConfigureAwait(false);
+            entry.MarkStarted();
             return new Lease(entry);
+        }
+        catch (OperationCanceledException) when (
+            cancellationToken.IsCancellationRequested && !entry.Backend.FaultedToken.IsCancellationRequested)
+        {
+            // Caller canceled its own wait; do not evict or dispose a shared backend that another caller may be starting or using.
+            throw;
+        }
+        catch (DrasiNotLeaderException)
+        {
+            // Follower failed fast; do not evict if a trigger listener is concurrently waiting for leadership on this entry.
+            throw;
         }
         catch
         {
-            await EvictFaultedEntryAsync(entry).ConfigureAwait(false);
+            if (entry.Backend.FaultedToken.IsCancellationRequested || !entry.IsStarted)
+            {
+                await EvictFaultedEntryAsync(entry).ConfigureAwait(false);
+            }
+
             throw;
         }
     }
@@ -170,9 +189,15 @@ public sealed class DrasiBackendFactory : IDrasiBackendFactory
 
     private sealed class SharedEntry(string key, IDrasiBackend backend)
     {
+        private int _started;
+
         public string Key { get; } = key;
 
         public IDrasiBackend Backend { get; } = backend;
+
+        public bool IsStarted => Volatile.Read(ref _started) != 0;
+
+        public void MarkStarted() => Volatile.Write(ref _started, 1);
     }
 
     private sealed class Lease(SharedEntry entry) : IDrasiBackendLease

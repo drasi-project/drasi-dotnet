@@ -32,11 +32,16 @@ namespace Drasi.Azure.LogicApps.Tests;
 public sealed class TriggerPushIntegrationTests
 {
     public static readonly ConcurrentQueue<JObject> ReceivedItems = new();
+    public static readonly ConcurrentQueue<JObject> SecondFunctionItems = new();
 
     [Fact]
     public async Task WebJobsHostReceivesNormalizedAddUpdateAndDeletePayloadsViaPushTrigger()
     {
         while (ReceivedItems.TryDequeue(out _))
+        {
+        }
+
+        while (SecondFunctionItems.TryDequeue(out _))
         {
         }
 
@@ -80,12 +85,16 @@ public sealed class TriggerPushIntegrationTests
                 Properties = new JsonObject { ["id"] = "rec-1", ["state"] = "open", ["score"] = 10 },
             });
 
-            var addItem = await DequeueWithinAsync(TimeSpan.FromSeconds(10));
+            var addItem = await DequeueWithinAsync(ReceivedItems, TimeSpan.FromSeconds(10));
             Assert.Equal("ADD", addItem["type"]?.ToString());
             Assert.Equal(JTokenType.Null, addItem["before"]!.Type);
             Assert.Equal("rec-1", addItem["after"]?["id"]?.ToString());
             Assert.Equal(10, addItem["after"]?["score"]?.Value<int>());
             Assert.Equal("rec-1", addItem["data"]?["id"]?.ToString());
+
+            // Both functions in the same declaring class receive the diff without colliding on reaction ID
+            var siblingAddItem = await DequeueWithinAsync(SecondFunctionItems, TimeSpan.FromSeconds(10));
+            Assert.Equal("rec-1", siblingAddItem["after"]?["id"]?.ToString());
 
             // 2. Update -> UPDATE (before and after populated)
             await lease.Backend.PushGraphChangeAsync("records", new SourceChange
@@ -96,7 +105,7 @@ public sealed class TriggerPushIntegrationTests
                 Properties = new JsonObject { ["id"] = "rec-1", ["state"] = "open", ["score"] = 25 },
             });
 
-            var updateItem = await DequeueWithinAsync(TimeSpan.FromSeconds(10));
+            var updateItem = await DequeueWithinAsync(ReceivedItems, TimeSpan.FromSeconds(10));
             Assert.Equal("UPDATE", updateItem["type"]?.ToString());
             Assert.Equal(10, updateItem["before"]?["score"]?.Value<int>());
             Assert.Equal(25, updateItem["after"]?["score"]?.Value<int>());
@@ -109,7 +118,7 @@ public sealed class TriggerPushIntegrationTests
                 Labels = ["Record"],
             });
 
-            var deleteItem = await DequeueWithinAsync(TimeSpan.FromSeconds(10));
+            var deleteItem = await DequeueWithinAsync(ReceivedItems, TimeSpan.FromSeconds(10));
             Assert.Equal("DELETE", deleteItem["type"]?.ToString());
             Assert.Equal("rec-1", deleteItem["before"]?["id"]?.ToString());
             Assert.Equal(JTokenType.Null, deleteItem["after"]!.Type);
@@ -120,12 +129,12 @@ public sealed class TriggerPushIntegrationTests
         }
     }
 
-    private static async Task<JObject> DequeueWithinAsync(TimeSpan timeout)
+    private static async Task<JObject> DequeueWithinAsync(ConcurrentQueue<JObject> queue, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
         while (DateTime.UtcNow < deadline)
         {
-            if (ReceivedItems.TryDequeue(out var item))
+            if (queue.TryDequeue(out var item))
             {
                 return item;
             }
@@ -153,6 +162,24 @@ public sealed class TriggerPushIntegrationTests
             foreach (var item in items)
             {
                 ReceivedItems.Enqueue(item);
+            }
+        }
+
+        [FunctionName("OnOpenRecordChangedSecond")]
+        public static void RunSecond(
+            [DrasiTrigger(
+                Connection = "DrasiTestConn",
+                OperationId = "onInlineQueryChanged",
+                QueryId = "open-records",
+                Language = "Cypher",
+                Query = "MATCH (r:Record) WHERE r.state = 'open' RETURN r.id AS id, r.score AS score",
+                Sources = "records",
+                IncludeInitialSnapshot = false)]
+            JObject[] items)
+        {
+            foreach (var item in items)
+            {
+                SecondFunctionItems.Enqueue(item);
             }
         }
     }

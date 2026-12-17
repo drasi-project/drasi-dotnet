@@ -38,7 +38,10 @@ public sealed class RemoteDrasiBackend : IDrasiBackend
 
     public CancellationToken FaultedToken => CancellationToken.None;
 
-    public Task EnsureStartedAsync(string? workflowAppLocation = null, CancellationToken cancellationToken = default)
+    public Task EnsureStartedAsync(
+        string? workflowAppLocation = null,
+        CancellationToken cancellationToken = default,
+        bool waitForLeadership = true)
         => throw NotSupported();
 
     public Task<IReadOnlyList<ComponentInfo>> ListSourcesAsync(CancellationToken cancellationToken = default)

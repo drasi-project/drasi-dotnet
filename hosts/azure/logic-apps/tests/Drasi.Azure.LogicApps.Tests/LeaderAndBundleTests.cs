@@ -12,10 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using System.IO.Compression;
+using System.Net;
+using System.Text.Json.Nodes;
+using Drasi;
 using Drasi.Azure.LogicApps.Cli;
 using Microsoft.Azure.WebJobs.Host;
+using Microsoft.Azure.WebJobs.Host.Executors;
 using Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.Backends;
 using Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.Hosting;
+using Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.Provider;
+using Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.Triggers;
+using Microsoft.Azure.Workflows.ServiceProviders.Abstractions;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.WindowsAzure.ResourceStack.Common.Collections;
+using Newtonsoft.Json.Linq;
 using Xunit;
 
 namespace Drasi.Azure.LogicApps.Tests;
@@ -214,12 +225,266 @@ public sealed class LeaderAndBundleTests
         }
     }
 
+    [Fact]
+    public void ExtensionBundlePatcherRejectsZipSlipPackageEntries()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "drasi-zipslip-test-" + Guid.NewGuid().ToString("N"));
+        var nupkgDir = Path.Combine(tempRoot, "pkgs");
+        Directory.CreateDirectory(nupkgDir);
+        try
+        {
+            var bundleVerDir = ExtensionBundlePatcher.CreateSyntheticBundleSkeleton(tempRoot, "1.194.31");
+            var evilPkg = Path.Combine(nupkgDir, "evil.1.0.0.nupkg");
+            using (var zip = ZipFile.Open(evilPkg, ZipArchiveMode.Create))
+            {
+                var entry = zip.CreateEntry("runtimes/../../victim.txt");
+                using var writer = new StreamWriter(entry.Open());
+                writer.Write("pwned");
+            }
+
+            var ex = Assert.Throws<InvalidOperationException>(() =>
+                ExtensionBundlePatcher.Register(bundleVerDir, nupkgDirectory: nupkgDir));
+            Assert.Contains("outside the staging directory", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.False(File.Exists(Path.Combine(Path.GetTempPath(), "victim.txt")));
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task StalledLeaseRenewalSignalsLeaseLostBeforeLeaseExpires()
+    {
+        var lockMgr = new InMemoryDistributedLockManager { StallRenewals = true };
+        var leaseDuration = TimeSpan.FromMilliseconds(400);
+        var coordinator = new DrasiLeaderCoordinator(
+            lockMgr,
+            leaseDuration: leaseDuration,
+            renewInterval: TimeSpan.FromMilliseconds(80),
+            retryInterval: TimeSpan.FromMilliseconds(50));
+
+        await using var lease = await coordinator.AcquireAsync("stalled-eng", enableLeaderElection: true, CancellationToken.None);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var lostTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var reg = lease.LeaseLostToken.Register(() => lostTcs.TrySetResult());
+
+        await lostTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        sw.Stop();
+
+        Assert.True(lease.LeaseLostToken.IsCancellationRequested);
+        Assert.True(sw.Elapsed < leaseDuration + TimeSpan.FromMilliseconds(150),
+            $"Expected lease-lost signal around safety deadline before expiry ({leaseDuration.TotalMilliseconds}ms), elapsed={sw.ElapsedMilliseconds}ms");
+    }
+
+    [Fact]
+    public async Task FollowerActionFailsFastWith503InsteadOfBlockingOnLeadership()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "drasi-follower-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var lockMgr = new InMemoryDistributedLockManager();
+            var resolver = new DrasiStoragePathResolver(rootOverride: tempRoot);
+
+            var leaderFactory = new DrasiBackendFactory(
+                resolver,
+                new DrasiLeaderCoordinator(lockMgr, leaseDuration: TimeSpan.FromSeconds(10), renewInterval: TimeSpan.FromSeconds(3)));
+            var followerFactory = new DrasiBackendFactory(
+                resolver,
+                new DrasiLeaderCoordinator(lockMgr, leaseDuration: TimeSpan.FromSeconds(10), renewInterval: TimeSpan.FromSeconds(3)));
+
+            await using (leaderFactory)
+            await using (followerFactory)
+            {
+                var leaderOpts = new DrasiConnectionOptions
+                {
+                    EngineId = "follower-failfast",
+                    EnablePersistentStorage = false,
+                    EnableLeaderElection = true,
+                };
+                await using var leaderLease = await leaderFactory.AcquireAsync(leaderOpts);
+
+                var followerProvider = new DrasiServiceOperationsProvider(followerFactory, resolver);
+                var connParams = new InsensitiveDictionary<JToken>
+                {
+                    ["engineId"] = "follower-failfast",
+                    ["enablePersistentStorage"] = false,
+                    ["enableLeaderElection"] = true,
+                };
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var ex = await Assert.ThrowsAsync<ServiceOperationsProviderException>(() =>
+                    followerProvider.InvokeOperation(
+                        DrasiBrandConstants.Operations.GetQueryResults,
+                        connParams,
+                        TempTestScope.CreateRequest(new InsensitiveDictionary<JToken> { ["queryId"] = "q1" })));
+                sw.Stop();
+
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, ex.HttpStatus);
+                Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), $"Follower should fail fast, elapsed={sw.ElapsedMilliseconds}ms");
+            }
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task EmbeddedBackendNormalizesSnakeCaseStoreSectionsWithoutDuplicateKeyFailure()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "drasi-snakecase-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var resolver = new DrasiStoragePathResolver(rootOverride: tempRoot);
+            var opts = new DrasiConnectionOptions
+            {
+                EngineId = "snake-stores",
+                EnablePersistentStorage = true,
+                EnableLeaderElection = false,
+                LocalStorageDirectory = tempRoot,
+                ConfigJson = """
+                {
+                  "id": "snake-stores",
+                  "state_store": { "kind": "redb", "path": "relative/state.redb" },
+                  "index_store": { "kind": "rocksdb", "path": "relative/index" },
+                  "wal_provider": { "kind": "redb", "path": "relative/wal" },
+                  "sources": [{ "id": "s1" }],
+                  "queries": [{ "id": "q1", "query": "MATCH (n:Item) RETURN n.id AS id", "sources": ["s1"] }]
+                }
+                """,
+            };
+
+            await using var backend = new EmbeddedDrasiBackend(
+                opts,
+                resolver,
+                new DrasiLeaderCoordinator(lockManager: null));
+            await backend.EnsureStartedAsync();
+
+            var queries = await backend.ListQueriesAsync();
+            Assert.Contains(queries, q => q.Id == "q1");
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task TriggerListenerResubscribesAutomaticallyAfterBackendFaultAndLeaseRecovery()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "drasi-resub-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var lockMgr = new InMemoryDistributedLockManager();
+            var resolver = new DrasiStoragePathResolver(rootOverride: tempRoot);
+            var coord = new DrasiLeaderCoordinator(
+                lockMgr,
+                leaseDuration: TimeSpan.FromSeconds(5),
+                renewInterval: TimeSpan.FromMilliseconds(80),
+                retryInterval: TimeSpan.FromMilliseconds(50));
+
+            await using var factory = new DrasiBackendFactory(resolver, coord);
+            var opts = new DrasiConnectionOptions
+            {
+                EngineId = "resub-engine",
+                EnablePersistentStorage = false,
+                EnableLeaderElection = true,
+            };
+
+            var received = new System.Collections.Concurrent.ConcurrentQueue<DrasiTriggerBatch>();
+            var executor = new RecordingExecutor(received);
+            var listener = new DrasiTriggerListener(
+                executor,
+                new DrasiTriggerConfiguration
+                {
+                    ConnectionOptions = opts,
+                    OperationId = "onInlineQueryChanged",
+                    WorkflowName = "resub-wf",
+                    QueryId = "resub-q",
+                    Query = "MATCH (n:Event) RETURN n.id AS id",
+                    Sources = ["events"],
+                    IncludeInitialSnapshot = false,
+                },
+                factory,
+                NullLogger.Instance);
+
+            await listener.StartAsync(CancellationToken.None);
+            try
+            {
+                // Revoke lease -> backend faults and shuts down, then allow reacquisition
+                lockMgr.BlockAcquisitions = true;
+                lockMgr.RevokeCurrentLease();
+                await Task.Delay(250);
+                lockMgr.BlockAcquisitions = false;
+
+                // Wait for listener recovery loop to acquire a new backend, recreate the inline query, and resubscribe
+                var recoveredDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+                var eventNum = 0;
+                DrasiTriggerBatch? delivered = null;
+                while (DateTime.UtcNow < recoveredDeadline && !received.TryDequeue(out delivered))
+                {
+                    var existing = await factory.TryAcquireExistingAsync(opts);
+                    if (existing is not null)
+                    {
+                        await using (existing)
+                        {
+                            var qs = await existing.Backend.ListQueriesAsync();
+                            if (qs.Any(q => q.Id == "resub-q"))
+                            {
+                                var id = $"e-after-failover-{++eventNum}";
+                                await existing.Backend.PushGraphChangeAsync("events", new SourceChange
+                                {
+                                    Op = ChangeOp.Insert,
+                                    Id = id,
+                                    Labels = ["Event"],
+                                    Properties = new JsonObject { ["id"] = id },
+                                });
+                            }
+                        }
+                    }
+
+                    await Task.Delay(150);
+                }
+
+                Assert.NotNull(delivered);
+                Assert.Contains(delivered!.Items, item => item["after"]?["id"]?.ToString()?.StartsWith("e-after-failover-") == true);
+            }
+            finally
+            {
+                await listener.StopAsync(CancellationToken.None);
+            }
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    private sealed class RecordingExecutor(System.Collections.Concurrent.ConcurrentQueue<DrasiTriggerBatch> queue)
+        : ITriggeredFunctionExecutor
+    {
+        public Task<FunctionResult> TryExecuteAsync(TriggeredFunctionData input, CancellationToken cancellationToken)
+        {
+            if (input.TriggerValue is DrasiTriggerBatch batch)
+            {
+                queue.Enqueue(batch);
+            }
+
+            return Task.FromResult(new FunctionResult(succeeded: true));
+        }
+    }
+
     private sealed class InMemoryDistributedLockManager : IDistributedLockManager
     {
         private readonly object _sync = new();
         private LeaseHandle? _active;
 
         public volatile bool BlockAcquisitions;
+        public volatile bool StallRenewals;
 
         public void RevokeCurrentLease()
         {
@@ -249,12 +514,17 @@ public sealed class LeaderAndBundleTests
             }
         }
 
-        public Task<bool> RenewAsync(IDistributedLock lockHandle, CancellationToken cancellationToken)
+        public async Task<bool> RenewAsync(IDistributedLock lockHandle, CancellationToken cancellationToken)
         {
+            if (StallRenewals)
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+
             lock (_sync)
             {
                 var ok = ReferenceEquals(_active, lockHandle);
-                return Task.FromResult(ok);
+                return ok;
             }
         }
 

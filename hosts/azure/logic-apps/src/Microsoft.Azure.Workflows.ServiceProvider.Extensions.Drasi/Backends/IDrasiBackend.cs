@@ -31,7 +31,10 @@ public interface IDrasiBackend : IAsyncDisposable
 
     CancellationToken FaultedToken { get; }
 
-    Task EnsureStartedAsync(string? workflowAppLocation = null, CancellationToken cancellationToken = default);
+    Task EnsureStartedAsync(
+        string? workflowAppLocation = null,
+        CancellationToken cancellationToken = default,
+        bool waitForLeadership = true);
 
     Task<IReadOnlyList<ComponentInfo>> ListSourcesAsync(CancellationToken cancellationToken = default);
 
@@ -79,7 +82,8 @@ public interface IDrasiBackendFactory : IAsyncDisposable
     Task<IDrasiBackendLease> AcquireAsync(
         DrasiConnectionOptions options,
         string? workflowAppLocation = null,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        bool waitForLeadership = true);
 
     Task<IDrasiBackendLease?> TryAcquireExistingAsync(
         DrasiConnectionOptions options,

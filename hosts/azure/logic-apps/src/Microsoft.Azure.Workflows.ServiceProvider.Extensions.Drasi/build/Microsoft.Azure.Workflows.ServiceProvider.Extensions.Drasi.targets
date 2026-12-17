@@ -1,7 +1,15 @@
 <Project>
   <Target Name="DrasiCopyNativeLibraryForLogicApps" AfterTargets="Build">
     <ItemGroup>
-      <_DrasiNativeRuntimes Include="$(NuGetPackageRoot)drasi\**\runtimes\**\native\*" />
+      <_DrasiPackageRef Include="@(ReferencePath);@(ReferenceCopyLocalPaths)"
+                        Condition="'%(NuGetPackageId)' == 'Drasi' and '%(NuGetPackageVersion)' != ''" />
+    </ItemGroup>
+    <PropertyGroup>
+      <_DrasiPackageVersion>@(_DrasiPackageRef->'%(NuGetPackageVersion)'->Distinct())</_DrasiPackageVersion>
+      <_DrasiPackageRuntimesDir Condition="'$(_DrasiPackageVersion)' != '' and '$(NuGetPackageRoot)' != ''">$(NuGetPackageRoot)drasi\$(_DrasiPackageVersion)\runtimes</_DrasiPackageRuntimesDir>
+    </PropertyGroup>
+    <ItemGroup Condition="'$(_DrasiPackageRuntimesDir)' != '' and Exists('$(_DrasiPackageRuntimesDir)')">
+      <_DrasiNativeRuntimes Include="$(_DrasiPackageRuntimesDir)\**\native\*" />
     </ItemGroup>
     <Copy
       Condition="'@(_DrasiNativeRuntimes)' != ''"

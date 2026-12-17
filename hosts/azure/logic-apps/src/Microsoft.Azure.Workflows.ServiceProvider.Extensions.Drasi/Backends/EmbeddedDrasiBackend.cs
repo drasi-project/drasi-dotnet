@@ -35,11 +35,16 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger<EmbeddedDrasiBackend> _logger;
     private readonly SemaphoreSlim _initGate = new(1, 1);
+    private readonly SemaphoreSlim _sourceGate = new(1, 1);
+    private readonly SemaphoreSlim _queryGate = new(1, 1);
+    private readonly Dictionary<string, string> _querySignatures = new(StringComparer.Ordinal);
+    private readonly object _engineSync = new();
     private readonly CancellationTokenSource _faultedCts = new();
 
     private DrasiLeaderLease? _leaderLease;
     private CancellationTokenRegistration _leaseLostRegistration;
     private Engine? _engine;
+    private bool _faulted;
     private bool _durableCapable;
     private int _disposed;
 
@@ -69,21 +74,35 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
 
     public async Task EnsureStartedAsync(
         string? workflowAppLocation = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool waitForLeadership = true)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (_engine is not null && !_faultedCts.IsCancellationRequested)
+        if (TryGetHealthyEngine() is not null)
         {
             return;
+        }
+
+        if (!waitForLeadership && _options.EnableLeaderElection && _initGate.CurrentCount == 0)
+        {
+            // Another caller (such as a passive trigger listener) is already waiting for leadership or starting up.
+            // Fail fast for non-waiting action requests rather than blocking behind leadership acquisition.
+            throw new DrasiNotLeaderException(_options.EngineId);
         }
 
         await _initGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            if (_engine is not null && !_faultedCts.IsCancellationRequested)
+            if (TryGetHealthyEngine() is not null)
             {
                 return;
+            }
+
+            if (_faulted || _faultedCts.IsCancellationRequested)
+            {
+                throw new InvalidOperationException(
+                    $"Embedded Drasi engine '{_options.EngineId}' lost its leader lease and must be reacquired.");
             }
 
             var configObj = LoadOptionalConfigJson(workflowAppLocation);
@@ -91,22 +110,43 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
                 ? cfgId
                 : _options.EngineId;
 
-            _leaderLease = await _leaderCoordinator.AcquireAsync(
+            var lease = await _leaderCoordinator.AcquireAsync(
                 effectiveId,
                 _options.EnableLeaderElection,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                waitForLeadership).ConfigureAwait(false);
+            _leaderLease = lease;
 
             try
             {
-                _leaseLostRegistration = _leaderLease.LeaseLostToken.Register(() =>
+                _leaseLostRegistration = lease.LeaseLostToken.Register(() =>
                 {
                     _ = Task.Run(HandleLeaseLostAsync);
                 });
 
+                using var startupCts = CancellationTokenSource.CreateLinkedTokenSource(
+                    cancellationToken,
+                    lease.LeaseLostToken,
+                    _faultedCts.Token);
+
                 var storePaths = _pathResolver.ResolveStorePaths(effectiveId, _options.LocalStorageDirectory);
-                var engineOptions = BuildEngineOptions(configObj, effectiveId, storePaths);
+                var engineOptions = BuildEngineOptions(configObj, effectiveId, storePaths, workflowAppLocation);
+
+                if (_options.EnableLeaderElection
+                    && lease.IsDistributedLease
+                    && _durableCapable
+                    && _options.RecoveryPolicy == RecoveryPolicy.Strict
+                    && string.IsNullOrWhiteSpace(_options.LocalStorageDirectory)
+                    && !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("WEBSITE_INSTANCE_ID")))
+                {
+                    throw new InvalidOperationException(
+                        $"Embedded Drasi engine '{effectiveId}' cannot guarantee RecoveryPolicy.Strict durable failover " +
+                        "across scaled-out Logic Apps workers using worker-local temporary storage. " +
+                        "Set recoveryPolicy='SkipGap', run single-instance (enableLeaderElection=false), or use remote drasi-server mode.");
+                }
+
                 var hadPersistedState = _durableCapable && HasPersistedState(storePaths);
-                await EnsureRequiredPluginsPulledAsync(configObj, engineOptions, storePaths, cancellationToken)
+                await EnsureRequiredPluginsPulledAsync(configObj, engineOptions, storePaths, startupCts.Token)
                     .ConfigureAwait(false);
 
                 if (configObj is not null)
@@ -122,12 +162,13 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
                         configObj,
                         effectiveId,
                         engineOptions,
-                        cancellationToken).ConfigureAwait(false);
+                        startupCts.Token).ConfigureAwait(false);
                 }
                 catch (DrasiException ex) when (
                     hadPersistedState &&
                     _options.RecoveryPolicy != RecoveryPolicy.Strict &&
-                    !IsStoreLockContention(ex))
+                    !IsStoreLockContention(ex) &&
+                    !lease.LeaseLostToken.IsCancellationRequested)
                 {
                     _logger.LogWarning(
                         ex,
@@ -140,10 +181,30 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
                         configObj,
                         effectiveId,
                         engineOptions,
-                        cancellationToken).ConfigureAwait(false);
+                        startupCts.Token).ConfigureAwait(false);
                 }
 
-                _engine = engine;
+                var published = false;
+                lock (_engineSync)
+                {
+                    if (!_faulted
+                        && !lease.LeaseLostToken.IsCancellationRequested
+                        && !_faultedCts.IsCancellationRequested
+                        && Volatile.Read(ref _disposed) == 0)
+                    {
+                        _engine = engine;
+                        published = true;
+                    }
+                }
+
+                if (!published)
+                {
+                    await SafeShutdownAndDisposeEngineAsync(engine).ConfigureAwait(false);
+                    throw new OperationCanceledException(
+                        $"Drasi leader lease for engine '{effectiveId}' was lost before startup completed.",
+                        lease.LeaseLostToken);
+                }
+
                 _logger.LogInformation(
                     "Started embedded Drasi engine '{EngineId}' (durable={Durable}, storage='{StorageDir}').",
                     engine.Id,
@@ -154,10 +215,10 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
             {
                 await _leaseLostRegistration.DisposeAsync().ConfigureAwait(false);
                 _leaseLostRegistration = default;
-                if (_leaderLease is not null)
+                var activeLease = Interlocked.Exchange(ref _leaderLease, null);
+                if (activeLease is not null)
                 {
-                    await _leaderLease.DisposeAsync().ConfigureAwait(false);
-                    _leaderLease = null;
+                    await activeLease.DisposeAsync().ConfigureAwait(false);
                 }
 
                 throw;
@@ -258,13 +319,35 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceId);
         var engine = await RequireEngineAsync(cancellationToken).ConfigureAwait(false);
-        var existing = await engine.ListSourcesAsync(cancellationToken).ConfigureAwait(false);
-        if (existing.Any(s => string.Equals(s.Id, sourceId, StringComparison.Ordinal)))
-        {
-            return;
-        }
 
-        await engine.AddSourceAsync(sourceId, autoStart: true, cancellationToken).ConfigureAwait(false);
+        await _sourceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var existing = await engine.ListSourcesAsync(cancellationToken).ConfigureAwait(false);
+            if (existing.Any(s => string.Equals(s.Id, sourceId, StringComparison.Ordinal)))
+            {
+                return;
+            }
+
+            try
+            {
+                await engine.AddSourceAsync(sourceId, autoStart: true, cancellationToken).ConfigureAwait(false);
+            }
+            catch (DrasiException)
+            {
+                var after = await engine.ListSourcesAsync(cancellationToken).ConfigureAwait(false);
+                if (after.Any(s => string.Equals(s.Id, sourceId, StringComparison.Ordinal)))
+                {
+                    return;
+                }
+
+                throw;
+            }
+        }
+        finally
+        {
+            _sourceGate.Release();
+        }
     }
 
     public async Task EnsureQueryAsync(
@@ -288,22 +371,37 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
             }
         }
 
-        var existing = await engine.ListQueriesAsync(cancellationToken).ConfigureAwait(false);
-        if (existing.Any(q => string.Equals(q.Id, queryId, StringComparison.Ordinal)))
+        await _queryGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            await engine.UpdateQueryAsync(queryId, query, sources, options, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        else
-        {
-            await engine.AddQueryAsync(queryId, query, sources, options, cancellationToken)
-                .ConfigureAwait(false);
-        }
+            var signature = $"{options?.Language ?? QueryLanguage.Cypher}|{string.Join(",", sources)}|{query}";
+            var existing = await engine.ListQueriesAsync(cancellationToken).ConfigureAwait(false);
+            var existingQuery = existing.FirstOrDefault(q => string.Equals(q.Id, queryId, StringComparison.Ordinal));
+            if (existingQuery is not null)
+            {
+                if (!_querySignatures.TryGetValue(queryId, out var prevSig) || !string.Equals(prevSig, signature, StringComparison.Ordinal))
+                {
+                    await engine.UpdateQueryAsync(queryId, query, sources, options, cancellationToken)
+                        .ConfigureAwait(false);
+                    _querySignatures[queryId] = signature;
+                }
+            }
+            else
+            {
+                await engine.AddQueryAsync(queryId, query, sources, options, cancellationToken)
+                    .ConfigureAwait(false);
+                _querySignatures[queryId] = signature;
+            }
 
-        if (waitForRunning && options?.AutoStart != false)
+            if (waitForRunning && options?.AutoStart != false)
+            {
+                await engine.WaitForQueryAsync(queryId, TimeSpan.FromSeconds(30), cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+        finally
         {
-            await engine.WaitForQueryAsync(queryId, TimeSpan.FromSeconds(30), cancellationToken)
-                .ConfigureAwait(false);
+            _queryGate.Release();
         }
     }
 
@@ -311,13 +409,22 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(queryId);
         var engine = await RequireEngineAsync(cancellationToken).ConfigureAwait(false);
-        var existing = await engine.ListQueriesAsync(cancellationToken).ConfigureAwait(false);
-        if (!existing.Any(q => string.Equals(q.Id, queryId, StringComparison.Ordinal)))
+        await _queryGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            return;
-        }
+            var existing = await engine.ListQueriesAsync(cancellationToken).ConfigureAwait(false);
+            if (!existing.Any(q => string.Equals(q.Id, queryId, StringComparison.Ordinal)))
+            {
+                return;
+            }
 
-        await engine.RemoveQueryAsync(queryId, cancellationToken).ConfigureAwait(false);
+            await engine.RemoveQueryAsync(queryId, cancellationToken).ConfigureAwait(false);
+            _querySignatures.Remove(queryId);
+        }
+        finally
+        {
+            _queryGate.Release();
+        }
     }
 
     public async Task<IReadOnlyList<JsonObject>> GetQueryResultsAsync(
@@ -414,7 +521,14 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
 
         await _leaseLostRegistration.DisposeAsync().ConfigureAwait(false);
 
-        var engine = Interlocked.Exchange(ref _engine, null);
+        Engine? engine;
+        lock (_engineSync)
+        {
+            _faulted = true;
+            engine = _engine;
+            _engine = null;
+        }
+
         if (engine is not null)
         {
             await SafeShutdownAndDisposeEngineAsync(engine).ConfigureAwait(false);
@@ -427,7 +541,17 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
         }
 
         _initGate.Dispose();
+        _sourceGate.Dispose();
+        _queryGate.Dispose();
         _faultedCts.Dispose();
+    }
+
+    private Engine? TryGetHealthyEngine()
+    {
+        lock (_engineSync)
+        {
+            return !_faulted && !_faultedCts.IsCancellationRequested ? _engine : null;
+        }
     }
 
     private async Task HandleLeaseLostAsync()
@@ -436,7 +560,14 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
             "Leader lease lost for Drasi engine '{EngineId}'; shutting down stores to release RocksDB/redb/WAL locks.",
             _options.EngineId);
 
-        var engine = Interlocked.Exchange(ref _engine, null);
+        Engine? engine;
+        lock (_engineSync)
+        {
+            _faulted = true;
+            engine = _engine;
+            _engine = null;
+        }
+
         if (engine is not null)
         {
             await SafeShutdownAndDisposeEngineAsync(engine).ConfigureAwait(false);
@@ -467,9 +598,11 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
 
     private async Task<Engine> RequireEngineAsync(CancellationToken cancellationToken)
     {
-        if (_engine is null)
+        var engine = TryGetHealthyEngine();
+        if (engine is null)
         {
             await EnsureStartedAsync(workflowAppLocation: null, cancellationToken).ConfigureAwait(false);
+            engine = TryGetHealthyEngine();
         }
 
         if (_faultedCts.IsCancellationRequested)
@@ -478,7 +611,7 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
                 $"Embedded Drasi engine '{_options.EngineId}' lost its leader lease and is shutting down.");
         }
 
-        return _engine ?? throw new InvalidOperationException("Embedded Drasi engine is not initialized.");
+        return engine ?? throw new InvalidOperationException("Embedded Drasi engine is not initialized.");
     }
 
     private JsonObject? LoadOptionalConfigJson(string? workflowAppLocation)
@@ -487,7 +620,8 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
     private EngineOptions BuildEngineOptions(
         JsonObject? configObj,
         string effectiveEngineId,
-        DrasiLocalStorePaths storePaths)
+        DrasiLocalStorePaths storePaths,
+        string? workflowAppLocation)
     {
         var opts = new EngineOptions
         {
@@ -497,6 +631,15 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
         var configuredPluginsDir = _options.PluginsDirectory
             ?? configObj?["pluginsDir"]?.GetValue<string>()
             ?? configObj?["plugins_dir"]?.GetValue<string>();
+
+        if (string.IsNullOrWhiteSpace(configuredPluginsDir) && _options.InstallPluginsFromLockfile)
+        {
+            var defaultPluginsDir = _pathResolver.ResolveApplicationFilePath("plugins", workflowAppLocation);
+            if (Directory.Exists(defaultPluginsDir))
+            {
+                configuredPluginsDir = defaultPluginsDir;
+            }
+        }
 
         if (!string.IsNullOrWhiteSpace(configuredPluginsDir))
         {
@@ -546,14 +689,22 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
         DrasiLocalStorePaths storePaths,
         CancellationToken cancellationToken)
     {
-        var pluginRefs = CollectRequiredPluginReferences(configObj, storePaths);
+        var targetDir = engineOptions.PluginsDir ?? storePaths.StagedPluginsDirectoryPath;
+        Directory.CreateDirectory(targetDir);
+
+        // Normalize alternate lockfile filename before reading so Engine.ReadLockfile finds it.
+        var canonicalLockfile = Path.Combine(targetDir, "plugins.lock");
+        var altLockfile = Path.Combine(targetDir, "drasi-plugins.lock");
+        if (!File.Exists(canonicalLockfile) && File.Exists(altLockfile))
+        {
+            File.Copy(altLockfile, canonicalLockfile, overwrite: false);
+        }
+
+        var pluginRefs = CollectRequiredPluginReferences(configObj, storePaths, targetDir);
         if (pluginRefs.Count == 0)
         {
             return;
         }
-
-        var targetDir = engineOptions.PluginsDir ?? storePaths.StagedPluginsDirectoryPath;
-        Directory.CreateDirectory(targetDir);
 
         foreach (var reference in pluginRefs)
         {
@@ -589,16 +740,18 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
 
     internal HashSet<string> CollectRequiredPluginReferences(
         JsonObject? configObj,
-        DrasiLocalStorePaths storePaths)
+        DrasiLocalStorePaths storePaths,
+        string? pluginsDir = null)
     {
         var pluginRefs = new HashSet<string>(StringComparer.Ordinal);
+        var lockfileDir = pluginsDir ?? storePaths.StagedPluginsDirectoryPath;
 
         if (_options.InstallPluginsFromLockfile)
         {
-            var lockfilePath = Path.Combine(storePaths.StagedPluginsDirectoryPath, "plugins.lock");
+            var lockfilePath = Path.Combine(lockfileDir, "plugins.lock");
             if (File.Exists(lockfilePath))
             {
-                foreach (var locked in Engine.ReadLockfile(storePaths.StagedPluginsDirectoryPath))
+                foreach (var locked in Engine.ReadLockfile(lockfileDir))
                 {
                     if (!string.IsNullOrWhiteSpace(locked.Reference))
                     {
@@ -701,10 +854,24 @@ public sealed class EmbeddedDrasiBackend : IDrasiBackend
         string snakeName,
         string safeLocalPath)
     {
-        var node = (root[camelName] ?? root[snakeName]) as JsonObject;
-        if (node is null)
+        var camelNode = root[camelName] as JsonObject;
+        var snakeNode = root[snakeName] as JsonObject;
+        if (camelNode is null && snakeNode is null)
         {
             return;
+        }
+
+        JsonObject node;
+        if (camelNode is not null)
+        {
+            node = camelNode;
+            root.Remove(snakeName);
+        }
+        else
+        {
+            root.Remove(snakeName);
+            node = snakeNode!;
+            root[camelName] = node;
         }
 
         var rawPath = node["path"]?.GetValue<string>();

@@ -207,6 +207,14 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
         {
             throw;
         }
+        catch (DrasiNotLeaderException ex)
+        {
+            throw new ServiceOperationsProviderException(
+                HttpStatusCode.ServiceUnavailable,
+                ServiceOperationsErrorResponseCode.ServiceOperationFailed,
+                ex.Message,
+                ex);
+        }
         catch (DrasiException ex)
         {
             var status = ex is ConfigException or SourceException
@@ -219,6 +227,12 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
         }
     }
 
+    private Task<IDrasiBackendLease> AcquireForActionAsync(
+        DrasiConnectionOptions connectionOptions,
+        string? workflowAppLocation,
+        CancellationToken ct)
+        => _backendFactory.AcquireAsync(connectionOptions, workflowAppLocation, ct, waitForLeadership: false);
+
     private async Task<ServiceOperationResponse> HandleGetQueryResultsAsync(
         DrasiConnectionOptions connectionOptions,
         InsensitiveDictionary<JToken> parameters,
@@ -226,7 +240,7 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
         CancellationToken ct)
     {
         var queryId = RequireNonEmptyString(Operations.GetQueryResults, parameters, "queryId");
-        await using var lease = await _backendFactory.AcquireAsync(connectionOptions, workflowAppLocation, ct)
+        await using var lease = await AcquireForActionAsync(connectionOptions, workflowAppLocation, ct)
             .ConfigureAwait(false);
         var rows = await lease.Backend.GetQueryResultsAsync(queryId, ct).ConfigureAwait(false);
         var body = new JObject
@@ -265,7 +279,7 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
             }
         }
 
-        await using var lease = await _backendFactory.AcquireAsync(connectionOptions, workflowAppLocation, ct)
+        await using var lease = await AcquireForActionAsync(connectionOptions, workflowAppLocation, ct)
             .ConfigureAwait(false);
 
         if (checkExisting)
@@ -526,7 +540,7 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
             EffectiveFrom = effectiveFrom,
         };
 
-        await using var lease = await _backendFactory.AcquireAsync(connectionOptions, workflowAppLocation, ct)
+        await using var lease = await AcquireForActionAsync(connectionOptions, workflowAppLocation, ct)
             .ConfigureAwait(false);
         await lease.Backend.PushGraphChangeAsync(sourceId, change, ct).ConfigureAwait(false);
 
@@ -564,7 +578,7 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
             : QueryLanguage.Cypher;
         var waitForRunning = ReadOptionalBool(parameters, "waitForRunning", defaultValue: true);
 
-        await using var lease = await _backendFactory.AcquireAsync(connectionOptions, workflowAppLocation, ct)
+        await using var lease = await AcquireForActionAsync(connectionOptions, workflowAppLocation, ct)
             .ConfigureAwait(false);
         await lease.Backend.EnsureQueryAsync(
             queryId,
@@ -594,7 +608,7 @@ public sealed class DrasiServiceOperationsProvider : IServiceOperationsProvider,
         CancellationToken ct)
     {
         var queryId = RequireNonEmptyString(Operations.RemoveQuery, parameters, "queryId");
-        await using var lease = await _backendFactory.AcquireAsync(connectionOptions, workflowAppLocation, ct)
+        await using var lease = await AcquireForActionAsync(connectionOptions, workflowAppLocation, ct)
             .ConfigureAwait(false);
         await lease.Backend.RemoveQueryAsync(queryId, ct).ConfigureAwait(false);
 

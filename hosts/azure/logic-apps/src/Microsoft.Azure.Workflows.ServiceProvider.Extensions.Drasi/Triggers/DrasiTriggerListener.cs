@@ -34,9 +34,12 @@ public sealed class DrasiTriggerListener : IListener
     private readonly IDrasiBackendFactory _backendFactory;
     private readonly ILogger _logger;
     private readonly CancellationTokenSource _stoppingCts = new();
+    private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
 
     private IDrasiBackendLease? _backendLease;
     private IAsyncDisposable? _subscription;
+    private CancellationTokenRegistration _faultRegistration;
+    private Task? _recoveryTask;
     private string? _activeQueryId;
     private bool _createdInlineQuery;
     private long _suppressBelowOrEqualSequence;
@@ -61,94 +64,175 @@ public sealed class DrasiTriggerListener : IListener
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stoppingCts.Token);
-        _backendLease = await _backendFactory
-            .AcquireAsync(_config.ConnectionOptions, workflowAppLocation: null, linked.Token)
-            .ConfigureAwait(false);
-
-        var backend = _backendLease.Backend;
-        var queryId = _config.ResolveQueryId();
-        _activeQueryId = queryId;
-
-        if (_config.IsInlineQuery)
-        {
-            if (string.IsNullOrWhiteSpace(_config.Query))
-            {
-                throw new InvalidOperationException(
-                    $"Inline Drasi trigger on workflow '{_config.WorkflowName}' requires a non-empty 'query'.");
-            }
-
-            if (_config.Sources.Count == 0)
-            {
-                throw new InvalidOperationException(
-                    $"Inline Drasi trigger on workflow '{_config.WorkflowName}' requires at least one entry in 'sources'.");
-            }
-
-            await backend.EnsureQueryAsync(
-                queryId,
-                _config.Query!,
-                _config.Sources,
-                new QueryOptions
-                {
-                    Language = _config.Language,
-                    AutoStart = true,
-                    EnableBootstrap = _config.EnableBootstrap,
-                },
-                waitForRunning: true,
-                linked.Token).ConfigureAwait(false);
-            _createdInlineQuery = true;
-        }
-        else
-        {
-            var queries = await backend.ListQueriesAsync(linked.Token).ConfigureAwait(false);
-            if (!queries.Any(q => string.Equals(q.Id, queryId, StringComparison.Ordinal)))
-            {
-                throw new InvalidOperationException(
-                    $"Drasi query '{queryId}' is not registered on engine '{backend.EngineId}'. " +
-                    "Define it in drasi.json, register it via EnsureQuery, or use OnInlineQueryChanged.");
-            }
-        }
-
-        if (!_config.IncludeInitialSnapshot)
-        {
-            var currentRows = await backend.GetQueryResultsAsync(queryId, linked.Token).ConfigureAwait(false);
-            if (currentRows.Count > 0)
-            {
-                // When subscribing to a query that already materialized bootstrap rows at sequence 1,
-                // record a 1-event initial snapshot suppression window if timestamp/metadata indicates snapshot,
-                // or suppress sequence == 1 when pre-existing rows match the initial replay.
-                _suppressBelowOrEqualSequence = 1;
-            }
-        }
-
-        var safeWorkflow = DrasiStoragePathResolver.SanitizeSegment(_config.WorkflowName ?? "workflow");
-        var safeQuery = DrasiStoragePathResolver.SanitizeSegment(queryId);
-        var reactionId = $"__logicapps_{safeWorkflow}_{safeQuery}";
-
-        _subscription = await backend.SubscribeQueryAsync(
-            subscriptionId: reactionId,
-            queryId: queryId,
-            callback: OnQueryResultAsync,
-            durable: backend.IsDurableCapable,
-            recoveryPolicy: backend.DefaultRecoveryPolicy,
-            cancellationToken: linked.Token).ConfigureAwait(false);
-
-        _logger.LogInformation(
-            "Started Drasi push trigger listener '{ReactionId}' on query '{QueryId}' (durable={Durable}, snapshot={Snapshot}).",
-            reactionId,
-            queryId,
-            backend.IsDurableCapable,
-            _config.IncludeInitialSnapshot);
-    }
-
-    public async Task StopAsync(CancellationToken cancellationToken)
-    {
+        await _lifecycleGate.WaitAsync(linked.Token).ConfigureAwait(false);
         try
         {
-            await _stoppingCts.CancelAsync().ConfigureAwait(false);
+            await SubscribeCoreAsync(linked.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            _lifecycleGate.Release();
+        }
+    }
+
+    private async Task SubscribeCoreAsync(CancellationToken cancellationToken)
+    {
+        var lease = await _backendFactory
+            .AcquireAsync(_config.ConnectionOptions, workflowAppLocation: null, cancellationToken, waitForLeadership: true)
+            .ConfigureAwait(false);
+
+        try
+        {
+            var backend = lease.Backend;
+            var queryId = _config.ResolveQueryId();
+            _activeQueryId = queryId;
+
+            if (_config.IsInlineQuery)
+            {
+                if (string.IsNullOrWhiteSpace(_config.Query))
+                {
+                    throw new InvalidOperationException(
+                        $"Inline Drasi trigger on workflow '{_config.WorkflowName}' requires a non-empty 'query'.");
+                }
+
+                if (_config.Sources.Count == 0)
+                {
+                    throw new InvalidOperationException(
+                        $"Inline Drasi trigger on workflow '{_config.WorkflowName}' requires at least one entry in 'sources'.");
+                }
+
+                await backend.EnsureQueryAsync(
+                    queryId,
+                    _config.Query!,
+                    _config.Sources,
+                    new QueryOptions
+                    {
+                        Language = _config.Language,
+                        AutoStart = true,
+                        EnableBootstrap = _config.EnableBootstrap,
+                    },
+                    waitForRunning: true,
+                    cancellationToken).ConfigureAwait(false);
+                _createdInlineQuery = true;
+            }
+            else
+            {
+                var queries = await backend.ListQueriesAsync(cancellationToken).ConfigureAwait(false);
+                if (!queries.Any(q => string.Equals(q.Id, queryId, StringComparison.Ordinal)))
+                {
+                    throw new InvalidOperationException(
+                        $"Drasi query '{queryId}' is not registered on engine '{backend.EngineId}'. " +
+                        "Define it in drasi.yaml/drasi.json, register it via EnsureQuery, or use OnInlineQueryChanged.");
+                }
+            }
+
+            if (!_config.IncludeInitialSnapshot)
+            {
+                var currentRows = await backend.GetQueryResultsAsync(queryId, cancellationToken).ConfigureAwait(false);
+                if (currentRows.Count > 0)
+                {
+                    _suppressBelowOrEqualSequence = 1;
+                }
+            }
+
+            var safeWorkflow = DrasiStoragePathResolver.SanitizeSegment(_config.WorkflowName ?? "workflow");
+            var safeQuery = DrasiStoragePathResolver.SanitizeSegment(queryId);
+            var reactionId = $"__logicapps_{safeWorkflow}_{safeQuery}";
+
+            var subscription = await backend.SubscribeQueryAsync(
+                subscriptionId: reactionId,
+                queryId: queryId,
+                callback: OnQueryResultAsync,
+                durable: backend.IsDurableCapable,
+                recoveryPolicy: backend.DefaultRecoveryPolicy,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            _backendLease = lease;
+            _subscription = subscription;
+            _faultRegistration = backend.FaultedToken.Register(() =>
+            {
+                if (!_stoppingCts.IsCancellationRequested)
+                {
+                    _recoveryTask = Task.Run(RecoverAfterBackendFaultAsync);
+                }
+            });
+
+            _logger.LogInformation(
+                "Started Drasi push trigger listener '{ReactionId}' on query '{QueryId}' (durable={Durable}, snapshot={Snapshot}).",
+                reactionId,
+                queryId,
+                backend.IsDurableCapable,
+                _config.IncludeInitialSnapshot);
         }
         catch
         {
+            await lease.DisposeAsync().ConfigureAwait(false);
+            throw;
         }
+    }
+
+    private async Task RecoverAfterBackendFaultAsync()
+    {
+        _logger.LogWarning(
+            "Drasi backend faulted for trigger listener on workflow '{WorkflowName}'; reacquiring backend and resubscribing.",
+            _config.WorkflowName);
+
+        var retryDelay = TimeSpan.FromMilliseconds(200);
+        while (!_stoppingCts.IsCancellationRequested)
+        {
+            try
+            {
+                await _lifecycleGate.WaitAsync(_stoppingCts.Token).ConfigureAwait(false);
+                try
+                {
+                    if (_stoppingCts.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    await TeardownSubscriptionAsync(removeInlineQuery: false, CancellationToken.None)
+                        .ConfigureAwait(false);
+                    await SubscribeCoreAsync(_stoppingCts.Token).ConfigureAwait(false);
+                    _logger.LogInformation(
+                        "Resubscribed Drasi trigger listener on workflow '{WorkflowName}' after backend recovery.",
+                        _config.WorkflowName);
+                    return;
+                }
+                finally
+                {
+                    _lifecycleGate.Release();
+                }
+            }
+            catch (OperationCanceledException) when (_stoppingCts.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Failed to resubscribe Drasi trigger listener on workflow '{WorkflowName}'; retrying in {DelayMs}ms.",
+                    _config.WorkflowName,
+                    (int)retryDelay.TotalMilliseconds);
+                try
+                {
+                    await Task.Delay(retryDelay, _stoppingCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                retryDelay = TimeSpan.FromMilliseconds(Math.Min(retryDelay.TotalMilliseconds * 2, 5000));
+            }
+        }
+    }
+
+    private async Task TeardownSubscriptionAsync(bool removeInlineQuery, CancellationToken cancellationToken)
+    {
+        var faultReg = _faultRegistration;
+        _faultRegistration = default;
+        await faultReg.DisposeAsync().ConfigureAwait(false);
 
         var sub = Interlocked.Exchange(ref _subscription, null);
         if (sub is not null)
@@ -161,7 +245,10 @@ public sealed class DrasiTriggerListener : IListener
         {
             try
             {
-                if (_createdInlineQuery && _config.RemoveQueryOnStop && !string.IsNullOrWhiteSpace(_activeQueryId))
+                if (removeInlineQuery
+                    && _createdInlineQuery
+                    && _config.RemoveQueryOnStop
+                    && !string.IsNullOrWhiteSpace(_activeQueryId))
                 {
                     await lease.Backend.RemoveQueryAsync(_activeQueryId!, cancellationToken).ConfigureAwait(false);
                 }
@@ -174,6 +261,39 @@ public sealed class DrasiTriggerListener : IListener
             {
                 await lease.DisposeAsync().ConfigureAwait(false);
             }
+        }
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _stoppingCts.CancelAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+
+        var recovery = _recoveryTask;
+        if (recovery is not null)
+        {
+            try
+            {
+                await recovery.ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        await _lifecycleGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            await TeardownSubscriptionAsync(removeInlineQuery: true, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _lifecycleGate.Release();
         }
     }
 
@@ -196,6 +316,7 @@ public sealed class DrasiTriggerListener : IListener
         }
 
         StopAsync(CancellationToken.None).GetAwaiter().GetResult();
+        _lifecycleGate.Dispose();
         _stoppingCts.Dispose();
     }
 

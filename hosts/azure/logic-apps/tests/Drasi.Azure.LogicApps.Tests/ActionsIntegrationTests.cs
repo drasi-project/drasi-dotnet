@@ -287,6 +287,35 @@ public sealed class ActionsIntegrationTests
     }
 
     [Fact]
+    public async Task ConcurrentFirstTimePushGraphChangesToNewSourceDoNotRace()
+    {
+        await using var scope = new TempTestScope();
+        var provider = new DrasiServiceOperationsProvider(scope.BackendFactory, scope.PathResolver);
+        var conn = new InsensitiveDictionary<JToken>
+        {
+            ["engineId"] = "concurrent-src-e2e",
+            ["enablePersistentStorage"] = false,
+            ["enableLeaderElection"] = false,
+        };
+
+        var tasks = Enumerable.Range(1, 8).Select(i => provider.InvokeOperation(
+            DrasiBrandConstants.Operations.PushGraphChange,
+            conn,
+            TempTestScope.CreateRequest(new InsensitiveDictionary<JToken>
+            {
+                ["sourceId"] = "brand-new-source",
+                ["operation"] = "Insert",
+                ["elementType"] = "Node",
+                ["id"] = $"node-{i}",
+                ["labels"] = new JArray("Item"),
+                ["properties"] = new JObject { ["id"] = $"node-{i}" },
+            }))).ToArray();
+
+        var responses = await Task.WhenAll(tasks);
+        Assert.All(responses, r => Assert.Equal(HttpStatusCode.Accepted, r.HttpStatus));
+    }
+
+    [Fact]
     public async Task RemoteModeStubThrowsClearNotSupportedException()
     {
         await using var scope = new TempTestScope();

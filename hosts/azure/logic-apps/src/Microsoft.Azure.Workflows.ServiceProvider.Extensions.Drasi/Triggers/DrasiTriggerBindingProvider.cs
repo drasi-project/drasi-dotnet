@@ -70,7 +70,7 @@ internal sealed class DrasiTriggerBindingProvider : ITriggerBindingProvider
                 "Supported types: JObject[], JArray, JObject, JToken, DrasiTriggerBatch, string.");
         }
 
-        var config = ResolveTriggerConfiguration(attribute, parameter.Member.DeclaringType?.Name);
+        var config = ResolveTriggerConfiguration(attribute);
         ITriggerBinding binding = new DrasiTriggerBinding(
             parameter,
             config,
@@ -79,9 +79,7 @@ internal sealed class DrasiTriggerBindingProvider : ITriggerBindingProvider
         return Task.FromResult<ITriggerBinding?>(binding);
     }
 
-    private DrasiTriggerConfiguration ResolveTriggerConfiguration(
-        DrasiTriggerAttribute attribute,
-        string? defaultWorkflowName)
+    private DrasiTriggerConfiguration ResolveTriggerConfiguration(DrasiTriggerAttribute attribute)
     {
         DrasiConnectionOptions connectionOptions;
         if (!string.IsNullOrWhiteSpace(attribute.ConnectionConfig))
@@ -112,7 +110,7 @@ internal sealed class DrasiTriggerBindingProvider : ITriggerBindingProvider
         {
             ConnectionOptions = connectionOptions,
             OperationId = ResolveText(attribute.OperationId),
-            WorkflowName = ResolveText(attribute.WorkflowName) ?? defaultWorkflowName,
+            WorkflowName = ResolveText(attribute.WorkflowName),
             QueryId = ResolveText(attribute.QueryId),
             Language = language,
             Query = ResolveText(attribute.Query),
