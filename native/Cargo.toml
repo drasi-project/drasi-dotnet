@@ -24,6 +24,11 @@ drasi-lib = { version = "=0.9.4", features = [
     "middleware-unwind",
 ] }
 drasi-core = "=0.5.11"
+drasi-query-ast = "=0.3.6"
+drasi-query-cypher = "=0.3.7"
+drasi-query-gql = "=0.3.7"
+drasi-functions-cypher = "=0.5.11"
+drasi-functions-gql = "=0.5.11"
 drasi-host-sdk = { version = "=0.12.0", features = ["watcher", "registry"] }
 drasi-plugin-sdk = "=0.12.0"
 drasi-state-store-redb = "=0.2.9"

@@ -1,0 +1,15 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <Authors>The Drasi Authors</Authors>
+    <Copyright>Copyright 2026 The Drasi Authors</Copyright>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageProjectUrl>https://drasi-project.github.io/drasi-dotnet/</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/drasi-project/drasi-dotnet</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <NoWarn>$(NoWarn);CS1591;NU1701;NETSDK1188;MSB3246</NoWarn>
+  </PropertyGroup>
+</Project>

@@ -17,14 +17,108 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use drasi_lib::builder::DrasiLibBuilder;
 use drasi_lib::identity::{ApplicationIdentityProvider, Credentials, PasswordIdentityProvider};
 use drasi_lib::secret_store::MemorySecretStoreProvider;
+use drasi_lib::{StateStoreError, StateStoreProvider, StateStoreResult};
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::RwLock;
 
 use crate::error::{ErrorCode, FfiError, FfiResult};
 use crate::wal::ReleasableWalProvider;
+
+pub struct ReleasableStateStoreProvider {
+    inner: RwLock<Option<Arc<dyn StateStoreProvider>>>,
+}
+
+impl ReleasableStateStoreProvider {
+    pub fn new(provider: Arc<dyn StateStoreProvider>) -> Self {
+        Self {
+            inner: RwLock::new(Some(provider)),
+        }
+    }
+
+    pub async fn release(&self) {
+        self.inner.write().await.take();
+    }
+}
+
+fn state_store_released() -> StateStoreError {
+    StateStoreError::StorageError("State store provider has been released".to_string())
+}
+
+#[async_trait]
+impl StateStoreProvider for ReleasableStateStoreProvider {
+    async fn get(&self, store_id: &str, key: &str) -> StateStoreResult<Option<Vec<u8>>> {
+        let guard = self.inner.read().await;
+        guard.as_ref().ok_or_else(state_store_released)?.get(store_id, key).await
+    }
+
+    async fn set(&self, store_id: &str, key: &str, value: Vec<u8>) -> StateStoreResult<()> {
+        let guard = self.inner.read().await;
+        guard.as_ref().ok_or_else(state_store_released)?.set(store_id, key, value).await
+    }
+
+    async fn delete(&self, store_id: &str, key: &str) -> StateStoreResult<bool> {
+        let guard = self.inner.read().await;
+        guard.as_ref().ok_or_else(state_store_released)?.delete(store_id, key).await
+    }
+
+    async fn contains_key(&self, store_id: &str, key: &str) -> StateStoreResult<bool> {
+        let guard = self.inner.read().await;
+        guard.as_ref().ok_or_else(state_store_released)?.contains_key(store_id, key).await
+    }
+
+    async fn get_many(
+        &self,
+        store_id: &str,
+        keys: &[&str],
+    ) -> StateStoreResult<HashMap<String, Vec<u8>>> {
+        let guard = self.inner.read().await;
+        guard.as_ref().ok_or_else(state_store_released)?.get_many(store_id, keys).await
+    }
+
+    async fn set_many(&self, store_id: &str, entries: &[(&str, &[u8])]) -> StateStoreResult<()> {
+        let guard = self.inner.read().await;
+        guard.as_ref().ok_or_else(state_store_released)?.set_many(store_id, entries).await
+    }
+
+    async fn delete_many(&self, store_id: &str, keys: &[&str]) -> StateStoreResult<usize> {
+        let guard = self.inner.read().await;
+        guard.as_ref().ok_or_else(state_store_released)?.delete_many(store_id, keys).await
+    }
+
+    async fn clear_store(&self, store_id: &str) -> StateStoreResult<usize> {
+        let guard = self.inner.read().await;
+        guard.as_ref().ok_or_else(state_store_released)?.clear_store(store_id).await
+    }
+
+    async fn list_keys(&self, store_id: &str) -> StateStoreResult<Vec<String>> {
+        let guard = self.inner.read().await;
+        guard.as_ref().ok_or_else(state_store_released)?.list_keys(store_id).await
+    }
+
+    async fn store_exists(&self, store_id: &str) -> StateStoreResult<bool> {
+        let guard = self.inner.read().await;
+        guard.as_ref().ok_or_else(state_store_released)?.store_exists(store_id).await
+    }
+
+    async fn key_count(&self, store_id: &str) -> StateStoreResult<usize> {
+        let guard = self.inner.read().await;
+        guard.as_ref().ok_or_else(state_store_released)?.key_count(store_id).await
+    }
+
+    async fn sync(&self) -> StateStoreResult<()> {
+        let guard = self.inner.read().await;
+        guard.as_ref().ok_or_else(state_store_released)?.sync().await
+    }
+
+    fn is_durable(&self) -> bool {
+        true
+    }
+}
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -127,9 +221,11 @@ impl CreateOptions {
     ) -> FfiResult<(
         DrasiLibBuilder,
         HashMap<String, String>,
+        Option<Arc<ReleasableStateStoreProvider>>,
         Option<Arc<ReleasableWalProvider>>,
     )> {
         let secrets = std::mem::take(&mut self.secrets);
+        let mut state_store_handle = None;
         let mut wal_provider_handle = None;
         let mut store = MemorySecretStoreProvider::new();
         for (name, value) in &secrets {
@@ -153,14 +249,16 @@ impl CreateOptions {
                     "a redb state store requires a 'path'",
                 )
             })?;
-            let provider =
+            let inner =
                 drasi_state_store_redb::RedbStateStoreProvider::new(&path).map_err(|err| {
                     FfiError::new(
                         ErrorCode::ConfigInvalid,
                         format!("could not open the redb state store at '{path}': {err}"),
                     )
                 })?;
-            builder = builder.with_state_store_provider(Arc::new(provider));
+            let provider = Arc::new(ReleasableStateStoreProvider::new(Arc::new(inner)));
+            builder = builder.with_state_store_provider(provider.clone());
+            state_store_handle = Some(provider);
         }
 
         if let Some(ref wal_provider) = self.wal_provider {
@@ -217,7 +315,7 @@ impl CreateOptions {
             builder = builder.with_identity_provider(provider);
         }
 
-        Ok((builder, secrets, wal_provider_handle))
+        Ok((builder, secrets, state_store_handle, wal_provider_handle))
     }
 }
 

@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi</AssemblyName>
+    <RootNamespace>Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi</RootNamespace>
+    <PackageId>Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi</PackageId>
+    <Version>0.3.0</Version>
+    <Description>Azure Logic Apps Standard built-in ServiceProvider connector and host integration for Drasi continuous queries.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>drasi;continuous-query;azure;logic-apps;workflows</PackageTags>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Azure.Workflows.WebJobs.Extension" Version="1.194.31" ExcludeAssets="build;buildTransitive" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\..\src\Drasi\Drasi.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Drasi.Azure.LogicApps.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="build\Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.targets" Pack="true" PackagePath="build\Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.targets" />
+    <None Include="build\Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.targets" Pack="true" PackagePath="buildTransitive\Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.targets" />
+    <None Include="..\..\..\..\..\README.md" Pack="true" PackagePath="\" />
+    <None Include="..\..\..\..\..\LICENSE" Pack="true" PackagePath="\" />
+  </ItemGroup>
+</Project>

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Runtime.InteropServices;
 
@@ -249,6 +250,9 @@ internal static partial class Native
     internal static partial nint drasi_host_info();
 
     [LibraryImport(LibraryName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial nint drasi_describe_query(string? language, string query, string? graphSchemaJson);
+
+    [LibraryImport(LibraryName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial nint drasi_search_plugins(string? query);
 
     [LibraryImport(LibraryName, StringMarshalling = StringMarshalling.Utf8)]
@@ -367,14 +371,54 @@ internal static partial class Native
             : nint.Zero;
     }
 
-    private static IEnumerable<string> CandidatePaths(string fileName)
+    internal static IEnumerable<string> CandidatePaths(
+        string fileName,
+        string? envOverride = null,
+        string? baseDirectory = null,
+        string? assemblyDirectory = null)
     {
-        var baseDir = AppContext.BaseDirectory;
+        var configured = envOverride ?? Environment.GetEnvironmentVariable("DRASI_NATIVE_LIB_PATH");
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            if (configured.EndsWith(fileName, StringComparison.OrdinalIgnoreCase)
+                || Path.HasExtension(configured))
+            {
+                yield return configured;
+            }
+
+            yield return Path.Combine(configured, fileName);
+            foreach (var rid in RidFallbacks())
+            {
+                yield return Path.Combine(configured, "runtimes", rid, "native", fileName);
+            }
+        }
+
+        var baseDir = baseDirectory ?? AppContext.BaseDirectory;
         yield return Path.Combine(baseDir, fileName);
 
         foreach (var rid in RidFallbacks())
         {
             yield return Path.Combine(baseDir, "runtimes", rid, "native", fileName);
+        }
+
+        var asmDir = assemblyDirectory ?? GetAssemblyDirectory();
+        if (!string.IsNullOrWhiteSpace(asmDir)
+            && !PathsEqual(asmDir, baseDir))
+        {
+            yield return Path.Combine(asmDir, fileName);
+            foreach (var rid in RidFallbacks())
+            {
+                yield return Path.Combine(asmDir, "runtimes", rid, "native", fileName);
+            }
+
+            var parentDir = Directory.GetParent(asmDir)?.FullName;
+            if (!string.IsNullOrWhiteSpace(parentDir))
+            {
+                foreach (var rid in RidFallbacks())
+                {
+                    yield return Path.Combine(parentDir, "runtimes", rid, "native", fileName);
+                }
+            }
         }
 
         var dir = new DirectoryInfo(baseDir);
@@ -384,6 +428,26 @@ internal static partial class Native
             yield return Path.Combine(dir.FullName, "native", "target", "debug", fileName);
             dir = dir.Parent;
         }
+    }
+
+    [UnconditionalSuppressMessage(
+        "SingleFile",
+        "IL3000:Avoid accessing Assembly file path when publishing as a single file",
+        Justification = "Guarded against empty Location; used only as an optional fallback when loaded from an extension bundle directory.")]
+    private static string? GetAssemblyDirectory()
+    {
+        var location = typeof(Native).Assembly.Location;
+        return string.IsNullOrEmpty(location) ? null : Path.GetDirectoryName(location);
+    }
+
+    private static bool PathsEqual(string left, string right)
+    {
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        var normalizedLeft = Path.TrimEndingDirectorySeparator(Path.GetFullPath(left));
+        var normalizedRight = Path.TrimEndingDirectorySeparator(Path.GetFullPath(right));
+        return string.Equals(normalizedLeft, normalizedRight, comparison);
     }
 
     private static IEnumerable<string> RidFallbacks()

@@ -183,6 +183,57 @@ public sealed class ErrorPathTests
     }
 
     [Fact]
+    public async Task FromConfigFailureReleasesStateStoreAndWalLocksForImmediateRetry()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "drasi-fromconfig-lock-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var opts = new EngineOptions
+            {
+                StateStore = new StateStoreOptions { Path = Path.Combine(dir, "state.redb") },
+                IndexStore = new IndexStoreOptions { Path = Path.Combine(dir, "index") },
+                WalProvider = new WalProviderOptions { Path = Path.Combine(dir, "wal") },
+            };
+
+            var badConfig = System.Text.Json.Nodes.JsonNode.Parse("""
+                {
+                  "id": "lock-release-test",
+                  "sources": [{ "id": "orders" }],
+                  "queries": [{
+                    "id": "broken-query",
+                    "query": "MATCH (o:Order",
+                    "sources": ["orders"]
+                  }]
+                }
+                """)!;
+
+            await Assert.ThrowsAnyAsync<DrasiException>(() => Engine.FromConfigAsync(badConfig, opts));
+
+            // Would fail with "Database already open. Cannot acquire lock." if from_config leaked state.redb
+            var goodConfig = System.Text.Json.Nodes.JsonNode.Parse("""
+                {
+                  "id": "lock-release-test",
+                  "sources": [{ "id": "orders" }],
+                  "queries": [{
+                    "id": "valid-query",
+                    "query": "MATCH (o:Order) RETURN o.id AS id",
+                    "sources": ["orders"]
+                  }]
+                }
+                """)!;
+
+            await using var engine = await Engine.FromConfigAsync(goodConfig, opts);
+            Assert.True(await engine.IsRunningAsync());
+            await engine.ShutdownAsync();
+        }
+        finally
+        {
+            TestEngine.TryDelete(dir);
+        }
+    }
+
+    [Fact]
     public void FromCodeMapsEveryStableCode()
     {
         Assert.Equal(

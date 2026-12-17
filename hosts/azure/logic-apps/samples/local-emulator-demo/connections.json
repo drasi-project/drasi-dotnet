@@ -1,0 +1,19 @@
+{
+  "serviceProviderConnections": {
+    "drasi": {
+      "displayName": "Embedded Drasi Engine",
+      "parameterSetName": "embedded",
+      "parameterValues": {
+        "engineId": "order-fulfillment-demo",
+        "configPath": "drasi.yaml",
+        "enablePersistentStorage": true,
+        "recoveryPolicy": "SkipGap",
+        "enableLeaderElection": true
+      },
+      "serviceProvider": {
+        "id": "/serviceProviders/drasi"
+      }
+    }
+  },
+  "managedApiConnections": {}
+}

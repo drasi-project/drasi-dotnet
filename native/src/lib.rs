@@ -30,6 +30,7 @@ mod error;
 mod host;
 mod logging;
 mod plugins;
+mod projection;
 mod secrets;
 mod stores;
 mod streams;
@@ -909,6 +910,20 @@ pub unsafe extern "C" fn drasi_engine_plugin_kinds(engine: *mut EngineHandle) ->
 #[no_mangle]
 pub unsafe extern "C" fn drasi_host_info() -> *mut c_char {
     catch_string(|| Ok(engine::host_info()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn drasi_describe_query(
+    language: *const c_char,
+    query: *const c_char,
+    graph_schema_json: *const c_char,
+) -> *mut c_char {
+    catch_string(|| {
+        let language = read_utf8_opt(language)?;
+        let query = read_utf8(query, "query")?;
+        let graph_schema_json = read_utf8_opt(graph_schema_json)?;
+        projection::describe_query_json(language, query, graph_schema_json)
+    })
 }
 
 #[no_mangle]

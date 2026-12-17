@@ -371,6 +371,28 @@ public sealed class GraphSchema
     public IReadOnlyList<string> SourcesWithoutSchema { get; init; } = [];
 }
 
+/// <summary>A single projected column in a continuous query's <c>RETURN</c> clause.</summary>
+public sealed class ProjectedColumn
+{
+    public required string Name { get; init; }
+
+    /// <summary>
+    /// Normalized JSON Schema primitive type (<c>string</c>, <c>integer</c>,
+    /// <c>number</c>, <c>boolean</c>, <c>array</c>, <c>object</c>, or <c>any</c>).
+    /// </summary>
+    public required string DataType { get; init; }
+}
+
+/// <summary>Static projection metadata parsed from a Cypher or GQL query.</summary>
+public sealed class QueryProjectionSchema
+{
+    public required QueryLanguage Language { get; init; }
+
+    public bool IsAggregation { get; init; }
+
+    public IReadOnlyList<ProjectedColumn> Columns { get; init; } = [];
+}
+
 public sealed class ConfigSchema
 {
     public string Name { get; init; } = "";

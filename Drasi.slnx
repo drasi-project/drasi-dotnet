@@ -15,4 +15,9 @@
   <Folder Name="/tests/">
     <Project Path="tests/Drasi.Tests/Drasi.Tests.csproj" />
   </Folder>
+  <Folder Name="/hosts/azure/logic-apps/">
+    <Project Path="hosts/azure/logic-apps/src/Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi/Microsoft.Azure.Workflows.ServiceProvider.Extensions.Drasi.csproj" />
+    <Project Path="hosts/azure/logic-apps/src/Drasi.Azure.LogicApps.Cli/Drasi.Azure.LogicApps.Cli.csproj" />
+    <Project Path="hosts/azure/logic-apps/tests/Drasi.Azure.LogicApps.Tests/Drasi.Azure.LogicApps.Tests.csproj" />
+  </Folder>
 </Solution>

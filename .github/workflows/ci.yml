@@ -47,8 +47,11 @@ jobs:
       - name: Native library
         run: cargo build --release --manifest-path native/Cargo.toml
 
-      - name: .NET tests
+      - name: .NET core tests
         run: dotnet test tests/Drasi.Tests/Drasi.Tests.csproj -c Release --nologo
+
+      - name: .NET Logic Apps connector tests
+        run: dotnet test hosts/azure/logic-apps/tests/Drasi.Azure.LogicApps.Tests/Drasi.Azure.LogicApps.Tests.csproj -c Release --nologo
 
   postgres-plugin-integration:
     runs-on: ubuntu-latest
